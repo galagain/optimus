@@ -34,6 +34,59 @@ def carry(move, points, rotation, origin, pose):
     return points @ turn.T+shift, turn @ rotation, turn @ origin+shift, [*position.tolist(), yaw]
 
 
+# A cloud whose points span less than this before its stamp is left as it is: no sweep
+# to undo, or a driver that stamps its clouds at the start of the sweep (the pose after
+# the stamp is not known yet when the scan arrives).
+MIN_SWEEP_S = 0.01
+SMALLEST_TURN_RAD = 1e-9
+
+
+def rotation_vector(rotation):
+    """Axis times angle (radians) of a 3 x 3 rotation."""
+    cosine = (np.trace(rotation) - 1.0) / 2.0
+    angle = math.acos(min(1.0, max(-1.0, cosine)))
+    if angle < SMALLEST_TURN_RAD:
+        return np.zeros(3)
+    skew = np.array([rotation[2, 1] - rotation[1, 2],
+                     rotation[0, 2] - rotation[2, 0],
+                     rotation[1, 0] - rotation[0, 1]])
+    axis = skew / (2.0 * math.sin(angle))
+    return axis * angle
+
+
+def turned(points, axis, angles):
+    """Each point rotated about the unit `axis` by its own angle (Rodrigues' formula)."""
+    cosine = np.cos(angles)[:, None]
+    sine = np.sin(angles)[:, None]
+    across = np.cross(axis, points)
+    along = (points @ axis)[:, None] * axis
+    return points * cosine + across * sine + along * (1.0 - cosine)
+
+
+def deskewed(sensor, times, start, reference):
+    """The points of one sweep in the sensor frame at the stamp of the scan, each moved
+    by what the sensor did between the moment it took that point and the stamp.
+
+    sensor: N x 3, in the sensor frame; times: N, seconds after the stamp (negative
+    before it); start, reference: (rotation, origin) of the sensor in the map at the
+    first point and at the stamp. A lidar turn lasts 0.1 s: within it the motion is
+    taken as uniform, so a point taken a fraction f of the sweep before the stamp gets
+    f of the sensor's motion from start to reference."""
+    first_s = float(times.min())
+    start_rotation, start_origin = start
+    rotation, origin = reference
+    # Pose of the sensor at the first point, seen from the sensor at the stamp.
+    relative_rotation = rotation.T @ start_rotation
+    relative_shift = rotation.T @ (start_origin - origin)
+    remaining = np.clip(times / first_s, 0.0, 1.0)    # 1 at the first point, 0 at the stamp
+    motion = rotation_vector(relative_rotation)
+    angle = float(np.linalg.norm(motion))
+    moved = sensor
+    if angle >= SMALLEST_TURN_RAD:
+        moved = turned(sensor, motion / angle, remaining * angle)
+    return moved + remaining[:, None] * relative_shift
+
+
 def beyond_range(sensor, min_range_m):
     """The points of a scan (sensor frame) at least `min_range_m` from the sensor. The
     Patrol's lidar hangs over the robot and sees its own body: the same limit as its
@@ -208,7 +261,9 @@ class RobotWorker:
         base_rotation, position = self.lookup(self.config['frame'], self.config['base_frame'], scan.stamp)
         base_to_centre_m = self.config.get('base_to_centre_m', 0.0)
         position = robot_middle(base_rotation, position, base_to_centre_m)
-        sensor = scan.load()
+        sensor, times = scan.load_timed()
+        if times is not None and len(times) and scan.stamp_after is not None:
+            sensor = self.deskew(scan, sensor, times, (rotation, origin))
         min_range_m = self.config.get('min_range_m', 0.0)
         if min_range_m > 0.0:
             sensor = beyond_range(sensor, min_range_m)
@@ -225,6 +280,17 @@ class RobotWorker:
             frame, version = self.frame, len(self.moves)
         points, rotation, origin, pose = carry(frame, points, rotation, origin, [*position.tolist(),yaw])
         return points, sensor, rotation, origin, pose, scan.time, version, scan.frame
+
+    def deskew(self, scan, sensor, times, reference):
+        """The scan's points as if all were taken at its stamp (`deskewed`), when it
+        has times that start before that stamp. `reference`: (rotation, origin) of the
+        sensor in the map at the stamp."""
+        first_s = float(times.min())
+        if first_s > -MIN_SWEEP_S:
+            return sensor
+        start_stamp = scan.stamp_after(first_s)
+        start = self.lookup(self.config['frame'], scan.frame, start_stamp)
+        return deskewed(sensor, times, start, reference)
 
     def aligned_pose(self, base_rotation, position):
         """[x, y, z, yaw] of the robot base in the common frame."""

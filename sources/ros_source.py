@@ -47,6 +47,7 @@ POSE_PERIOD_S = 0.1        # the newest pose of each robot is read from TF this 
 CAMERA_CHECK_PERIOD_S = 0.5   # how often the demand for the camera's images is looked at
 IMAGE_QUEUE_DEPTH = 5      # images kept by DDS: an old image is of no use
 NANOSECONDS_TO_S = 1e-9
+POINT_TIME_FIELD = 'time'  # per-point time of the Velodyne driver, read with "deskew"
 # tf2 always uses the absolute /tf and /tf_static; a robot under a name has its own
 TF_REMAPS = ['--ros-args', '-r', '/tf:=tf', '-r', '/tf_static:=tf_static']
 
@@ -63,19 +64,30 @@ def matrix(transform):
     return rotation, np.array([t.x, t.y, t.z])
 
 
-def cloud_points(message):
-    """x, y, z of every point of a PointCloud2, as an N x 3 float64 array."""
+def cloud_points(message, with_time=False):
+    """x, y, z of every point of a PointCloud2, as an N x 3 float64 array. With
+    `with_time`, and a cloud that has a `time` field (the Velodyne driver's: seconds after
+    the stamp of the cloud), N x 4 with that time last."""
+    field_names = ['x', 'y', 'z']
+    has_time = any(field.name == POINT_TIME_FIELD for field in message.fields)
+    if with_time and has_time:
+        field_names.append(POINT_TIME_FIELD)
     # read_points gives one record per point. read_points_numpy would be shorter, but it
     # refuses a cloud whose fields are not all of one type, even those it is not asked
     # for: the Velodyne's has float32 coordinates and a uint16 ring number.
-    records = point_cloud2.read_points(message, field_names=['x', 'y', 'z'],
-                                       skip_nans=False)
+    records = point_cloud2.read_points(message, field_names=field_names, skip_nans=False)
     records = records.reshape(-1)
-    points = np.empty((records.shape[0], 3), dtype=np.float64)
-    points[:, 0] = records['x']
-    points[:, 1] = records['y']
-    points[:, 2] = records['z']
+    points = np.empty((records.shape[0], len(field_names)), dtype=np.float64)
+    for column, name in enumerate(field_names):
+        points[:, column] = records[name]
     return points
+
+
+def stamp_after(stamp, offset_s):
+    """The stamp `offset_s` seconds after `stamp` (negative: before it), on its clock."""
+    offset_ns = int(round(offset_s / NANOSECONDS_TO_S))
+    return rclpy.time.Time(nanoseconds=stamp.nanoseconds + offset_ns,
+                           clock_type=stamp.clock_type)
 
 
 def calibration_folder():
@@ -212,11 +224,17 @@ class RosRobot:
         seconds = stamp.nanoseconds * NANOSECONDS_TO_S
         point_count = message.width * message.height
 
+        deskew = bool(self.config.get('deskew', False))
+
         # Decoding is left to the worker: this callback only queues the scan.
         def points():
-            return cloud_points(message)
+            return cloud_points(message, with_time=deskew)
 
-        scan = Scan(stamp, seconds, message.header.frame_id, points, point_count)
+        def later(offset_s):
+            return stamp_after(stamp, offset_s)
+
+        scan = Scan(stamp, seconds, message.header.frame_id, points, point_count,
+                    stamp_after=later)
         self.worker.receive(scan)
 
     def odometry_reset(self, message):

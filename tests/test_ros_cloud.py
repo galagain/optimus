@@ -58,6 +58,14 @@ class VelodyneCloudTest(unittest.TestCase):
         expected = [[1.0, -1.0, 0.25], [2.0, 0.5, 0.0], [3.0, 0.0, -0.75]]
         np.testing.assert_allclose(points, expected)
 
+    def test_the_time_of_each_point_for_the_deskew(self):
+        records = np.zeros(2, dtype=VELODYNE_RECORD)
+        records['x'] = [1.0, 2.0]
+        records['time'] = [-0.0997, 0.0013]     # the real cloud's first and last points
+        points = cloud_points(velodyne_cloud(records), with_time=True)
+        self.assertEqual(points.shape, (2, 4))
+        np.testing.assert_allclose(points[:, 3], [-0.0997, 0.0013], rtol=1e-6)
+
     def test_empty_cloud(self):
         records = np.zeros(0, dtype=VELODYNE_RECORD)
         points = cloud_points(velodyne_cloud(records))

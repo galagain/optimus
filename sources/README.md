@@ -74,6 +74,10 @@ robots ROS.
   à l'instant de chaque scan vient de `frame` → `base_frame` et de `base_frame` → repère
   du nuage : sur le Patrol, `odom` → `base_link` publié par RKO-LIO, et le lidar monté à
   l'envers décrit par l'URDF. Rien d'autre n'est lu.
+- **Heure de chaque point** : avec `"deskew": true`, le champ `time` du nuage (le pilote
+  Velodyne date le nuage à la fin du tour, ses points de −0,1 s à 0) est lu aussi, et le
+  worker place chaque point avec la pose du capteur à son instant (`deskewed` dans
+  `viewer/stream_worker.py`).
 - **Commande** : avec `cmd_vel_topic`, le robot est commandable
   (`geometry_msgs/Twist`). Sur le Patrol c'est `nav_vel`, l'entrée « navigation » de
   twist_mux : la manette et la page du téléphone passent devant, et l'entrée tombe après
