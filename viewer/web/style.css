@@ -104,8 +104,7 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
 .group { display: flex; gap: 2px; }
 .group + .group { margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--line); }
 .group[hidden] { display: none; }
-#scene { padding: 6px 11px 6px 9px; }
-#scene:disabled { opacity: .5; cursor: progress; }
+#scenes button:disabled { opacity: .5; cursor: progress; }
 #explore { color: var(--text); padding: 6px 12px 6px 9px; font-weight: 500; }
 #explore svg { fill: currentColor; stroke: none; }
 #explore .stop, #explore.live .play { display: none; }
@@ -137,6 +136,29 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
 #minimap { position: fixed; top: 16px; right: 18px; width: 236px; height: 177px; cursor: crosshair;
            opacity: .82; transition: opacity .2s; filter: drop-shadow(0 6px 18px rgba(0, 0, 0, .45)); }
 #minimap:hover { opacity: 1; }
+/* The watch: who is around the post, under the minimap; the alert, top centre. */
+#contacts { position: fixed; top: 204px; right: 18px; width: 236px; display: flex; flex-direction: column; gap: 3px;
+            font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
+#contacts .head { display: flex; justify-content: space-between; padding: 0 3px 3px; color: var(--muted); }
+.contact { pointer-events: auto; display: grid; grid-template-columns: 7px auto 1fr; align-items: center; gap: 8px;
+           width: 100%; padding: 6px 9px; text-align: left; color: var(--text); border-radius: 9px;
+           background: var(--panel); border: 1px solid var(--line); backdrop-filter: blur(14px); }
+.contact:hover { border-color: rgba(255, 255, 255, .2); }
+.contact i { width: 7px; height: 7px; border-radius: 50%; background: var(--kind); }
+.contact b { font-weight: 500; }
+.contact span { color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.contact[data-kind=ennemi] { --kind: var(--dynamic); }
+.contact[data-kind=ami] { --kind: #3ddc97; }
+.contact[data-kind=inconnu] { --kind: #d89442; }
+.contact.alert { border-color: rgba(255, 77, 94, .6); }
+.contact.lost { opacity: .5; }
+.contact.lost i { background: none; box-shadow: inset 0 0 0 1.5px var(--kind); }
+#alert { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); margin: 0; padding: 7px 15px 7px 12px;
+         display: flex; align-items: center; gap: 9px; border-radius: 999px; font-weight: 500; white-space: nowrap;
+         color: #ffe3e6; background: rgba(255, 77, 94, .16); border: 1px solid rgba(255, 77, 94, .6);
+         backdrop-filter: blur(14px); pointer-events: none; }
+#alert::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dynamic);
+                 animation: beat 1s ease-in-out infinite; }
 #scale { align-items: center; gap: 8px; padding: 0 6px; color: var(--muted); font-size: 12px;
          font-variant-numeric: tabular-nums; }
 #scale .ramp { width: 96px; height: 6px; border-radius: 3px;
@@ -146,7 +168,8 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
   #robots { flex-direction: row; top: auto; bottom: 74px; left: 12px; right: 12px; width: auto;
             overflow-x: auto; overflow-y: hidden; }
   .robot { width: 132px; }
-  #count, #explored { display: none; }
+  #count, #explored, #contacts { display: none; }
+  #alert { top: 54px; }
   #minimap { width: 132px; height: 99px; top: 12px; right: 12px; }
   .bar { bottom: 12px; }
 }

@@ -36,7 +36,7 @@ Deux règles évitent de tourner en rond :
   robot est passé était à portée de son LiDAR : c'est inobservable (sous un
   houppier, derrière un tronc), pas une frontière.
 
-## 2. Les tâches (`zones`, `assign`)
+## 2. Les tâches (`zones`, `assign`, `rounds`)
 
 Les frontières sont découpées en **zones** d'environ `zone_m` (4 m). Chaque robot
 reçoit la zone la moins coûteuse :
@@ -52,6 +52,23 @@ partagent le terrain au lieu de se suivre. Un robot garde le même point visé t
 que sa zone existe ; sans cela l'objectif change à chaque scan et le robot pivote
 sur place. Une zone atteinte qui ne s'ouvre pas, ou dont le robot ne se rapproche
 plus pendant `patience_s` (25 s de son horloge), est abandonnée.
+
+**Rondes** (`"patrol": true`). Quand il ne reste plus de zone pour un robot, il
+ne s'arrête pas : il fait des rondes. Le disque de rayon `radius_m` est découpé en
+carrés de `sweep_cell_m` (6 m) ; un carré est *regardé* dès qu'un robot passe à
+moins de `sweep_view_m` (12 m). Chaque robot sans zone vise le carré le plus
+avantageux :
+
+```
+coût = trajet (m) − sweep_weight × secondes depuis le dernier regard (plafonné à sweep_max_s)
+     + éloignement des points visés par les autres robots
+     − sticky_m si c'est le carré qu'il vise déjà
+```
+
+Le robot change d'objectif dès que le carré a été regardé, sans s'y arrêter : il
+balaye. Une zone à explorer qui apparaît (une frontière découverte en chemin)
+reprend la priorité. Un carré que le robot n'arrive pas à approcher est laissé
+pour un tour suivant.
 
 ## 3. Trajet et conduite
 
@@ -84,7 +101,8 @@ Le robot s'arrête de lui-même quand :
   rouler quand on cesse d'émettre). `deadman.py` tourne dans un processus séparé,
   nourri par la boucle de conduite : si elle se tait plus de 1,5 s ou si le
   programme meurt pendant qu'il conduit, il envoie des vitesses nulles.
-- `radius_m` borne l'exploration autour du point de départ.
+- `radius_m` borne l'exploration et les rondes autour du point de départ, ou de
+  `origin` s'il est donné.
 
 ## Réglages (`"exploration"` dans `robots.json`)
 
@@ -92,6 +110,10 @@ Le robot s'arrête de lui-même quand :
 |---|---|---|
 | `speed_mps`, `turn_rps` | 0,8 ; 0,8 | vitesse d'avance et de lacet maximales |
 | `radius_m` | 60 | rayon maximal autour du départ |
+| `origin` | départ du premier robot | centre de ce rayon, `[x, y]` |
+| `patrol` | non | rondes une fois l'exploration finie |
+| `sweep_cell_m`, `sweep_view_m` | 6 ; 12 | rondes : taille des carrés, distance à laquelle un carré est regardé |
+| `sweep_weight`, `sweep_max_s` | 0,4 ; 300 | rondes : mètres de trajet que vaut une seconde sans regard, et plafond |
 | `robot_radius_m`, `safety_m` | 0,6 ; 0,15 | cercle du robot et marge autour des obstacles |
 | `max_slope_deg` | 22 | pente maximale |
 | `zone_m`, `separation_m` | 4 ; 6 | taille des zones, distance entre objectifs |

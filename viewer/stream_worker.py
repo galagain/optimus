@@ -359,6 +359,10 @@ class RobotWorker:
             self.error = ''
 
     def snapshots(self):
+        """Copy the map for the viewers, about once a second. The copy holds the
+        lock that every scan needs: on a map of millions of points it would starve
+        them, so it never takes more than a sixth of the time. `map_points_max`
+        caps what is served (one point in n), for the browser's sake."""
         while self.running:
             start = time.monotonic()
             with self.cache_lock:
@@ -367,6 +371,10 @@ class RobotWorker:
                     version = self.metrics['processed_scans']
                 points, counts = self.cache.snapshot()
                 elevation = self.cache.elevation()
+            held = time.monotonic()-start
+            limit = self.config.get('map_points_max')
+            if limit and len(points) > limit:
+                points = points[::-(-len(points)//limit)]
             data = points.tobytes()
             with self.state_lock:
                 if epoch == self.epoch:
@@ -375,7 +383,9 @@ class RobotWorker:
                     self.map_version = version
                     self.map_epoch = epoch
                     self.metrics['counts'] = counts
-            time.sleep(max(0.05,1-(time.monotonic()-start)))
+            wake = start+min(4.0, max(1.0, 6*held))
+            while self.running and time.monotonic() < wake:
+                time.sleep(min(0.1, max(0.01, wake-time.monotonic())))
 
     def light_snapshot(self):
         """The map as remote viewers get it: at most LIGHT_MAP_POINTS points, renewed

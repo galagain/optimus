@@ -1,14 +1,18 @@
 """Synthetic robot, to try the viewer without a LiDAR: `"source": "demo"` in robots.json.
 
 A 32-beam sensor in a synthetic world (synthetic_lidar.py). Nothing is published:
-scans go straight to the robot's worker. Two worlds, chosen by `"scene"` on the
+scans go straight to the robot's worker. Three worlds, chosen by `"scene"` on the
 robots: "campus" (default), a 90 × 60 m district with six buildings, streets, a
-roundabout, a ring road, four pedestrians and two cars; "yard", the small
-closed yard of the first demo, kept for the tests.
+roundabout, a ring road, four pedestrians and two cars; "camp", a tent in an
+open forest of trees, rocks and fallen trunks, with two people of the camp and
+three strangers walking around it; "yard", the small closed yard of the first
+demo, kept for the tests.
 
-All the demo robots share one `World`: the pedestrians and the car go round
-closed circuits without ever jumping, stop when a robot stands in their way and
-set off again; each robot's LiDAR sees them, and the other robots.
+The demo robots of a scene share one `World`: the pedestrians and the cars go
+round closed circuits without ever jumping, stop when a robot stands in their
+way and set off again; each robot's LiDAR sees them, and the other robots.
+The people of the camp carry a beacon (`World.badges`): that is how the watch
+(surveillance/watch.py) tells them from strangers.
 
 With `"drive": true` the robot obeys velocity commands (unicycle model, stopped
 by walls and trunks), so that the exploration can be tried end to end:
@@ -54,7 +58,7 @@ def campus():
     """90 × 60 m district: an avenue with a roundabout between two rows of three
     buildings, four cross streets, a ring road along the outer wall."""
     terrain = lambda x, y: 0.9*np.sin(np.asarray(x)/14.0)*np.cos(np.asarray(y)/12.0) + 0.02*np.asarray(x)
-    town = L.Scene(terrain, seed=5, grass=0.12, grass_share=0.2)
+    town = L.Scene(terrain, seed=5, grass=0.12, grass_share=0.2, slope=0.12, cull=True)
     town.box(0, 30, 90.5, 0.5, 3.5).box(0, -30, 90.5, 0.5, 3.5)      # outer wall
     town.box(-45, 0, 0.5, 60, 3.5).box(45, 0, 0.5, 60, 3.5)
     # Buildings: north row, then south row. Streets of 10 m between them.
@@ -80,7 +84,60 @@ def campus():
     return town
 
 
-SCENES = dict(campus=campus, yard=yard)
+def camp():
+    """Open forest around a tent, with no wall anywhere: trees, rocks and fallen
+    trunks out to 95 m, a clearing in the middle. Two people of the camp and
+    three strangers walk their own rounds between the trees."""
+    terrain = lambda x, y: 0.8*np.sin(x/17.0)*np.cos(y/13.0)+0.5*np.sin((x+y)/29.0)+0.25*np.sin(x/5.3+1.0)*np.sin(y/6.1)
+    forest = L.Scene(terrain, seed=6, grass=0.15, grass_share=0.3, slope=0.17, cull=True)
+    # The tent: a ridge of 4 × 3 m, 2.1 m high, as four slabs one inside the other.
+    for width, height in ((3.0, 0.55), (2.25, 1.1), (1.5, 1.6), (0.75, 2.1)):
+        forest.box(0, 0, 4.0, width, height)
+    forest.box(3.4, -2.6, 1.2, 0.8, 0.8).box(-3.2, 2.8, 0.8, 0.8, 0.6)       # crates beside it
+
+    # Who walks here. The people of the camp stay close; the strangers roam farther out.
+    person = (0.5, 0.5)
+    ring = lambda radii, turn=0.0: [(r*math.cos(turn+2*math.pi*k/len(radii)), r*math.sin(turn+2*math.pi*k/len(radii)))
+                                    for k, r in enumerate(radii)]
+    forest.patrol(ring((11, 12.5, 10.5, 12, 11.5, 13, 10.5, 12)), 1.2, *person, 1.75, role='ami', name='Sentinelle')
+    forest.patrol([(7, 6), (17, 9), (25, 19), (15, 27), (5, 17)], 1.3, *person, 1.8, role='ami', name='Éclaireur')
+    forest.patrol(ring((34, 40, 31, 38, 42, 33, 37, 41), 0.3), 1.5, *person, 1.8, role='ennemi')
+    forest.patrol([(-13, -11), (-30, -9), (-38, -25), (-23, -36), (-10, -25)], 1.1, *person, 1.7, role='ennemi')
+    forest.patrol([(16, -8), (33, -6), (42, -21), (27, -31), (15, -20)], 1.3, *person, 1.75, role='ennemi')
+    for patrol, offset in zip(forest.patrols, (0.0, 30.0, 60.0, 15.0, 45.0)):
+        patrol.s = offset
+
+    # Everything else is scattered at random, but never on a path, never in the
+    # clearing, and always far enough apart for a robot to pass between.
+    rng = np.random.default_rng(11)
+    placed = []                                   # (x, y, radius) of what stands there already
+
+    def room(x, y, radius, gap, clearing):
+        return (math.hypot(x, y) > clearing+radius
+                and all(math.hypot(x-px, y-py) > radius+pr+gap for px, py, pr in placed)
+                and all(L.path_distance(patrol.path, x, y) > radius+1.6 for patrol in forest.patrols))
+
+    def scatter(count, radius_of, gap, clearing, reach=95.0):
+        while count:
+            distance, angle = reach*math.sqrt(rng.random()), 2*math.pi*rng.random()
+            x, y, radius = distance*math.cos(angle), distance*math.sin(angle), radius_of()
+            if room(x, y, radius, gap, clearing):
+                placed.append((x, y, radius))
+                count -= 1
+                yield round(x, 2), round(y, 2), radius
+
+    for x, y, radius in scatter(70, lambda: rng.uniform(0.4, 1.3), 2.2, 7.0):          # rocks
+        forest.cylinders.append((x, y, round(radius, 2), round(float(rng.uniform(0.5, 1.2))*radius+0.3, 2)))
+    for x, y, radius in scatter(14, lambda: 2.6, 2.0, 10.0, 70.0):                     # fallen trunks
+        long, across = (5.0, 0.5) if rng.random() < 0.5 else (0.5, 5.0)
+        forest.box(x, y, long, across, 0.55)
+    for x, y, radius in scatter(520, lambda: rng.uniform(0.15, 0.35), 3.6, 9.0):       # trees
+        forest.tree(x, y, trunk=round(radius, 2), height=round(float(rng.uniform(3.5, 6.5)), 1),
+                    crown=round(float(rng.uniform(1.5, 2.6)), 1), density=0.45)
+    return forest
+
+
+SCENES = dict(campus=campus, camp=camp, yard=yard)
 
 
 def scene(name='campus'):
@@ -88,7 +145,7 @@ def scene(name='campus'):
 
 
 class World:
-    """The one yard all the demo robots live in: who is where, right now."""
+    """The one place all the demo robots of a scene live in: who is where, right now."""
 
     def __init__(self, name='campus'):
         self.name = name
@@ -109,6 +166,20 @@ class World:
             seen += [(x, y, heading, *ROBOT, L.STATIC) for robot, (x, y, heading) in self.robots.items()
                      if robot != viewer]
         return seen
+
+    def people(self):
+        """Who really walks here: [(name, role, x, y)]. The truth, for the tests."""
+        with self.lock:
+            return [(patrol.name, patrol.role, *patrol.pose()[:2]) for patrol in self.scene.patrols if patrol.role]
+
+    def badges(self):
+        """Beacons carried by the people of the camp: [(name, x, y)]."""
+        return [(name, x, y) for name, role, x, y in self.people() if role == 'ami']
+
+    def close(self):
+        self.running = False
+        if WORLDS.get(self.name) is self:
+            del WORLDS[self.name]
 
     def blocked(self, patrol):
         """A robot stands in the way: just ahead, within the width of the path."""
@@ -133,28 +204,19 @@ class World:
             time.sleep(dt)
 
 
-WORLD = None
+WORLDS = {}       # scene name -> the world its robots share
 
 
 def world(name='campus'):
-    """The world shared by the demo robots; made by the first of them."""
-    global WORLD
-    if WORLD is None or not WORLD.running:
-        WORLD = World(name)
-    return WORLD
-
-
-def shutdown():
-    """Stop the world (the viewer is leaving the demo); the next demo starts a new one."""
-    global WORLD
-    if WORLD is not None:
-        WORLD.running = False
-        WORLD = None
+    """The world shared by the demo robots of a scene; made by the first of them."""
+    if name not in WORLDS or not WORLDS[name].running:
+        WORLDS[name] = World(name)
+    return WORLDS[name]
 
 
 class DemoSource:
-    def __init__(self, config, worker, rate=5.0):
-        self.config, self.worker, self.rate = config, worker, rate
+    def __init__(self, config, worker):
+        self.config, self.worker, self.rate = config, worker, float(config.get('rate_hz', 5.0))
         self.world = world(config.get('scene', 'campus'))
         self.scene = self.world.scene
         self.poses = {}
@@ -187,10 +249,13 @@ class DemoSource:
         return L.yaw_matrix(heading), origin
 
     def collides(self, x, y):
-        for bx, by, hx, hy, _ in self.scene.boxes:
+        boxes, cylinders = self.scene.boxes, self.scene.cylinders
+        if self.scene.cull:                       # hundreds of trunks: only those at hand
+            boxes, cylinders, _ = self.scene.near((x, y), BODY)
+        for bx, by, hx, hy, _ in boxes:
             if abs(x-bx) < hx+BODY and abs(y-by) < hy+BODY:
                 return True
-        if any(math.hypot(x-cx, y-cy) < radius+BODY for cx, cy, radius, _ in self.scene.cylinders):
+        if any(math.hypot(x-cx, y-cy) < radius+BODY for cx, cy, radius, _ in cylinders):
             return True
         # Pedestrians, the car and the other robots are solid too.
         for bx, by, heading, half, _, _ in self.world.bodies(self.config['id']):
@@ -219,6 +284,10 @@ class DemoSource:
             raise RuntimeError('Ce robot de démonstration suit un trajet fixe')
         with self.lock:
             self.twist, self.twist_at = (float(linear), float(angular)), time.monotonic()
+
+    def badges(self):
+        """Friendly beacons this robot hears, in its own frame: [(name, x, y)]."""
+        return self.world.badges()
 
     def latest_pose(self):
         t = time.monotonic()-self.started

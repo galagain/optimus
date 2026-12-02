@@ -1,0 +1,112 @@
+{
+  "host": "127.0.0.1",
+  "port": 8091,
+  "robots": [
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.15,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "camp",
+      "id": "camp-a",
+      "name": "Alpha",
+      "color": "#ffb454",
+      "start": [
+        5,
+        0,
+        0
+      ],
+      "map_points_max": 1500000,
+      "rate_hz": 4
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.15,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "camp",
+      "id": "camp-b",
+      "name": "Bravo",
+      "color": "#9ba6ff",
+      "start": [
+        -2.5,
+        4.33,
+        120
+      ],
+      "map_points_max": 1500000,
+      "rate_hz": 4
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.15,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "camp",
+      "id": "camp-c",
+      "name": "Charlie",
+      "color": "#65e5c4",
+      "start": [
+        -2.5,
+        -4.33,
+        -120
+      ],
+      "map_points_max": 1500000,
+      "rate_hz": 4
+    }
+  ],
+  "ground_workers": 3,
+  "exploration": {
+    "speed_mps": 1.2,
+    "radius_m": 50,
+    "origin": [
+      0,
+      0
+    ],
+    "autostart": true,
+    "patrol": true
+  },
+  "surveillance": {
+    "post": [
+      0,
+      0
+    ],
+    "radius_m": 50,
+    "alert_m": 25
+  }
+}

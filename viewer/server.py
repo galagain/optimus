@@ -7,8 +7,9 @@ With `"host": "0.0.0.0"` the site is open to the local network. Only the machine
 that runs it may command (start, stop, reset): the others are spectators, and
 receive lighter clouds (viewer.stream_worker.LIGHT_*) and no camera picture.
 
-Two scenes, switched while running (POST /api/scene): "live", the robots of
-robots.json, and "demo", the synthetic district of robots.demo.json."""
+Three scenes, switched while running (POST /api/scene): "live", the robots of
+robots.json; "demo", the synthetic district of robots.demo.json; "camp", the
+watch around a tent in a forest of robots.camp.json."""
 import functools
 import gzip
 import json
@@ -22,15 +23,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import project
 from exploration.explore import Explorer
+from surveillance.watch import Watch
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
 WEB = Path(__file__).parent / 'web'    # the page
-SCENES = dict(live='robots.json', demo='robots.demo.json')     # scene name -> configuration file
+SCENES = dict(live='robots.json', demo='robots.demo.json', camp='robots.camp.json')   # scene -> configuration file
+LABELS = dict(live=('Direct', 'Les robots en direct'),
+              demo=('Démo 1', 'Démo 1 — un quartier simulé, trois robots l’explorent ; rien n’est envoyé aux vrais robots'),
+              camp=('Démo 2', 'Démo 2 — un bivouac en forêt : trois robots font des rondes à 50 m autour de la tente '
+                              'et repèrent qui s’en approche ; rien n’est envoyé aux vrais robots'))
 SCENE = None       # name of the scene being shown
 WORKERS = {}       # its robots,
 SOURCES = []       # their transports,
-EXPLORER = None    # and their exploration
+EXPLORER = None    # their exploration
+WATCH = None       # and, if the scene has a post to guard, the watch around it
+SCENE_LIST = []    # the scenes offered to the page
 POOL = None
 SWITCH = threading.Lock()
 
@@ -75,17 +83,35 @@ def connect(configs, pool):
 
 def open_scene(name):
     """Start the robots and the exploration of a scene; they become the ones served."""
-    global SCENE, WORKERS, SOURCES, EXPLORER
+    global SCENE, WORKERS, SOURCES, EXPLORER, WATCH
     config = json.loads((ROOT/SCENES[name]).read_text())
     workers, sources = connect(config['robots'], POOL)
     explorer = Explorer(workers, config.get('exploration'))
-    SCENE, WORKERS, SOURCES, EXPLORER = name, workers, sources, explorer
+    watch = Watch(workers, config['surveillance']) if config.get('surveillance') else None
+    SCENE, WORKERS, SOURCES, EXPLORER, WATCH = name, workers, sources, explorer, watch
     return config
 
 
-def close_scene(workers, sources, explorer):
+def scene_list():
+    """What the page offers: [{id, label, title}]. A configuration file may name
+    its own scene (`"label"`, `"title"`), as robots.json does for the simulator."""
+    result = []
+    for name, file in SCENES.items():
+        label, title = LABELS[name]
+        try:
+            config = json.loads((ROOT/file).read_text())
+            label, title = config.get('label', label), config.get('title', title)
+        except (OSError, ValueError):
+            pass
+        result.append(dict(id=name, label=label, title=title))
+    return result
+
+
+def close_scene(workers, sources, explorer, watch):
     """Stop a scene for good: robots this program was driving are braked first."""
     explorer.close()
+    if watch:
+        watch.close()
     for worker in workers.values():
         worker.stop()
     for source in sources:
@@ -93,9 +119,8 @@ def close_scene(workers, sources, explorer):
             source.close()
         except Exception as error:
             print(f'fermeture : {error!r}', flush=True)
-    if any(type(source).__name__ == 'DemoSource' for source in sources):
-        from sources import demo_source
-        demo_source.shutdown()
+    for world in {source.world for source in sources if hasattr(source, 'world')}:
+        world.close()                     # a demo world stops with its robots
 
 
 def switch_scene(name):
@@ -103,7 +128,7 @@ def switch_scene(name):
     with SWITCH:
         if name == SCENE:
             return True
-        previous = (WORKERS, SOURCES, EXPLORER)
+        previous = (WORKERS, SOURCES, EXPLORER, WATCH)
         previous[2].stop()                # nothing of ours keeps moving during the change
         open_scene(name)
         close_scene(*previous)
@@ -113,21 +138,25 @@ def switch_scene(name):
 
 class Handler(BaseHTTPRequestHandler):
     def local(self):
-        """The request comes from the machine that runs the viewer."""
-        return self.client_address[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1')
+        """The request comes from the machine that runs the viewer: over the loopback,
+        or to one of its own addresses from that same address (its browser opened
+        on the network address of the site)."""
+        peer = self.client_address[0]
+        return peer in ('127.0.0.1', '::1', '::ffff:127.0.0.1') or peer == self.connection.getsockname()[0]
 
     def do_GET(self):
         path = self.path.split('?')[0]
         headers = {}
         spectator = not self.local()
-        WORKERS, EXPLORER, scene = globals()['WORKERS'], globals()['EXPLORER'], SCENE   # one scene per request
+        WORKERS, EXPLORER, WATCH, scene = (globals()[name] for name in ('WORKERS', 'EXPLORER', 'WATCH', 'SCENE'))   # one scene per request
         if path == '/api/state':
             exploration = EXPLORER.status()
             if spectator:      # the exploration map is renewed one time in five for spectators
                 exploration['map_version'] -= exploration['map_version'] % 5
             data = json.dumps(dict(robots=[worker.status(light=spectator) for worker in WORKERS.values()],
-                                   exploration=exploration, viewer=dict(local=not spectator),
-                                   scene=scene, scenes=sorted(SCENES)),
+                                   exploration=exploration, watch=WATCH.status() if WATCH else None,
+                                   viewer=dict(local=not spectator), scene=scene,
+                                   scenes=SCENE_LIST),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
         elif path == '/api/explore/map':
@@ -194,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        """/api/explore {"action": "start" | "stop" | "reset"} and /api/scene {"scene": "live" | "demo"}.
+        """/api/explore {"action": "start" | "stop" | "reset"} and /api/scene {"scene": "live" | "demo" | "camp"}.
         Only from the machine that runs the viewer."""
         path = self.path.split('?')[0]
         if path not in ('/api/explore', '/api/scene'):
@@ -239,11 +268,11 @@ def interrupt(*_):
 
 
 if __name__ == '__main__':
-    # A configuration given on the command line replaces robots.json; the demo
-    # file starts directly in the demo.
+    # A configuration given on the command line replaces robots.json; the file of
+    # a demo starts directly in that demo.
     first = 'live'
     if len(sys.argv) > 1:
-        first = 'demo' if sys.argv[1] == SCENES['demo'] else 'live'
+        first = next((name for name, file in SCENES.items() if file == sys.argv[1]), 'live')
         SCENES[first] = sys.argv[1]
     config = json.loads((ROOT/SCENES[first]).read_text())
     POOL = ground_pool(config.get('ground_workers',3))
@@ -252,6 +281,7 @@ if __name__ == '__main__':
     for future in warmups:
         future.result()
     open_scene(first)
+    SCENE_LIST = scene_list()
     port = int(os.environ.get('PORT', config['port']))   # PORT=8091 python3 server.py
     server = ThreadingHTTPServer((config.get('host','127.0.0.1'),port),Handler)
     # A killed viewer must not leave a robot driving on its last command.
@@ -265,5 +295,5 @@ if __name__ == '__main__':
         pass
     finally:
         server.server_close()
-        close_scene(WORKERS, SOURCES, EXPLORER)
+        close_scene(WORKERS, SOURCES, EXPLORER, WATCH)
         POOL.shutdown(wait=False,cancel_futures=True)

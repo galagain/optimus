@@ -13,9 +13,12 @@ MAX_RANGE = 40.0
 
 
 class Scene:
-    def __init__(self, terrain, seed=0, grass=0.0, grass_share=0.0):
+    def __init__(self, terrain, seed=0, grass=0.0, grass_share=0.0, slope=None, cull=False):
         self.terrain = terrain            # (x, y) arrays -> z
         self.grass, self.grass_share = grass, grass_share
+        self.slope = slope                # steepest gradient of the terrain, if known: rays stride over clear air
+        self.cull = cull                  # large scene: each object is only tried against the rays that face it
+        self.index = None
         self.boxes, self.cylinders, self.spheres, self.movers, self.patrols = [], [], [], [], []
         self.rng = np.random.default_rng(seed)
 
@@ -36,9 +39,21 @@ class Scene:
         self.movers.append((x, y, vx, vy, sx/2, sy/2, height))
         return self
 
-    def patrol(self, points, speed, length, width, height):
-        self.patrols.append(Patrol(points, speed, length, width, height))
+    def patrol(self, points, speed, length, width, height, role=None, name=None):
+        self.patrols.append(Patrol(points, speed, length, width, height, role=role, name=name))
         return self
+
+    def near(self, origin, reach):
+        """The boxes, cylinders and spheres within `reach` of a sensor at `origin`."""
+        sizes = (len(self.boxes), len(self.cylinders), len(self.spheres))
+        if self.index is None or self.index[0] != sizes:
+            boxes = np.array([(x, y, math.hypot(hx, hy)) for x, y, hx, hy, _ in self.boxes]).reshape(-1, 3)
+            cylinders = np.array([(x, y, radius) for x, y, radius, _ in self.cylinders]).reshape(-1, 3)
+            spheres = np.array([(x, y, radius) for x, y, _, radius, _ in self.spheres]).reshape(-1, 3)
+            self.index = (sizes, boxes, cylinders, spheres)
+        return tuple([items[k] for k in np.flatnonzero(np.hypot(table[:, 0]-origin[0], table[:, 1]-origin[1])
+                                                       < reach+table[:, 2])]
+                     for items, table in zip((self.boxes, self.cylinders, self.spheres), self.index[1:]))
 
     def ground_z(self, x, y):
         return self.terrain(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
@@ -51,7 +66,8 @@ class Patrol:
     the heading changes smoothly without the path leaving its lane. `s` is the distance travelled along the path, advanced by whoever
     runs the world (demo_source.py); `pose()` gives (x, y, heading) there."""
 
-    def __init__(self, points, speed, length, width, height, radius=None):
+    def __init__(self, points, speed, length, width, height, radius=None, role=None, name=None):
+        self.role, self.name = role, name       # who it is, for the scenes that tell people apart
         corners = np.asarray(points, dtype=float)
         edges = np.hypot(*(np.roll(corners, -1, axis=0)-corners).T)
         radius = min(3.0, 0.3*float(edges.min())) if radius is None else radius
@@ -85,6 +101,14 @@ class Patrol:
         ahead = self.path[(k+2) % len(self.path)]
         heading = math.atan2(*((1-t)*(b-a)+t*(ahead-b))[::-1])      # turns along the segment
         return float(a[0]+t*(b[0]-a[0])), float(a[1]+t*(b[1]-a[1])), heading
+
+
+def path_distance(path, x, y):
+    """Distance from (x, y) to a closed path given by its points."""
+    a, b = path, np.roll(path, -1, axis=0)
+    edge, to = b-a, np.array([x, y])-a
+    t = np.clip((to*edge).sum(axis=1)/np.maximum((edge*edge).sum(axis=1), 1e-12), 0, 1)
+    return float(np.hypot(*(to-t[:, None]*edge).T).min())
 
 
 def oriented_hits(origin, direction, x, y, heading, half, low, high):
@@ -133,63 +157,106 @@ def cast(scene, origin, rotation, time, beams=32, columns=720, noise=0.02, dropo
     rng = scene.rng
     best = np.full(count, np.inf)
     label = np.full(count, -1)
+    boxes, cylinders, spheres = scene.boxes, scene.cylinders, scene.spheres
+    if scene.cull:
+        # A forest holds hundreds of trunks: keep those in range, and try each one
+        # against the few rays that point its way instead of the whole sweep.
+        boxes, cylinders, spheres = scene.near(origin, MAX_RANGE)
+        bearing = np.arctan2(direction[:, 1], direction[:, 0])
+        order = np.argsort(bearing)
+        bearing = bearing[order]
 
-    def take(distance, value):
-        closer = distance < best
-        best[closer] = distance[closer]
-        label[closer] = value
+    def facing(x, y, radius):
+        """(ray indices or None for all, their directions) that may meet a vertical
+        cylinder of `radius` around (x, y)."""
+        distance = math.hypot(x-origin[0], y-origin[1])
+        if not scene.cull or distance <= radius*1.05:
+            return None, direction
+        half = math.asin(radius/distance)+0.01
+        low = (math.atan2(y-origin[1], x-origin[0])-half+math.pi) % (2*math.pi)-math.pi
+        first, high = np.searchsorted(bearing, low), low+2*half
+        if high <= math.pi:
+            rays = order[first:np.searchsorted(bearing, high, side='right')]
+        else:
+            rays = np.concatenate((order[first:], order[:np.searchsorted(bearing, high-2*math.pi, side='right')]))
+        return rays, direction[rays]
 
-    for x, y, hx, hy, height in scene.boxes:
+    def take(distance, value, rays=None):
+        if rays is None:
+            closer = distance < best
+            best[closer] = distance[closer]
+            label[closer] = value
+        else:
+            closer = distance < best[rays]
+            best[rays[closer]] = distance[closer]
+            label[rays[closer]] = value
+
+    for x, y, hx, hy, height in boxes:
+        rays, toward = facing(x, y, math.hypot(hx, hy))
         base = float(scene.ground_z(x, y))
-        take(box_hits(origin, direction, np.array([x-hx, y-hy, base-1]), np.array([x+hx, y+hy, base+height])), STATIC)
+        take(box_hits(origin, toward, np.array([x-hx, y-hy, base-1]), np.array([x+hx, y+hy, base+height])), STATIC, rays)
     for x, y, vx, vy, hx, hy, height in scene.movers:
         cx, cy = x+vx*time, y+vy*time
         base = float(scene.ground_z(cx, cy))
         take(box_hits(origin, direction, np.array([cx-hx, cy-hy, base]), np.array([cx+hx, cy+hy, base+height])), MOVING)
     for x, y, heading, half, height, kind in bodies:
+        rays, toward = facing(x, y, math.hypot(*half))
         base = float(scene.ground_z(x, y))
-        take(oriented_hits(origin, direction, x, y, heading, half, base, base+height), kind)
-    for x, y, radius, height in scene.cylinders:
-        near, _ = circle_hits(origin, direction, x, y, radius)
+        take(oriented_hits(origin, toward, x, y, heading, half, base, base+height), kind, rays)
+    for x, y, radius, height in cylinders:
+        rays, toward = facing(x, y, radius)
+        near, _ = circle_hits(origin, toward, x, y, radius)
         base = float(scene.ground_z(x, y))
-        z = origin[2]+np.where(np.isfinite(near), near, 0)*direction[:, 2]
-        take(np.where((near > 0) & (z > base-1) & (z < base+height), near, np.inf), STATIC)
-    for x, y, z, radius, density in scene.spheres:
+        z = origin[2]+np.where(np.isfinite(near), near, 0)*toward[:, 2]
+        take(np.where((near > 0) & (z > base-1) & (z < base+height), near, np.inf), STATIC, rays)
+    for x, y, z, radius, density in spheres:
+        rays, toward = facing(x, y, radius)
         centre = np.array([x, y, float(scene.ground_z(x, y))+z])
         offset = origin-centre
-        b = 2*(direction @ offset)
+        b = 2*(toward @ offset)
         disc = b*b-4*(offset @ offset-radius*radius)
         ok = disc > 0
         root = np.sqrt(np.where(ok, disc, 0))
         near, far = (-b-root)/2, (-b+root)/2
         # A leaf stops the ray somewhere inside the crown; long chords are denser.
-        stopped = ok & (near > 0) & (rng.random(count) < density*np.clip((far-near)/radius, 0, 1))
-        take(np.where(stopped, near+rng.random(count)*(far-near), np.inf), FOLIAGE)
+        stopped = ok & (near > 0) & (rng.random(len(toward)) < density*np.clip((far-near)/radius, 0, 1))
+        take(np.where(stopped, near+rng.random(len(toward))*(far-near), np.inf), FOLIAGE, rays)
 
-    # Terrain: march along the rays, then bisect the first crossing.
+    # Terrain: march along the rays still in the air, then bisect the first crossing.
     grass = np.where(rng.random(count) < scene.grass_share, rng.random(count)*scene.grass, 0.0)
     limit = np.minimum(best, MAX_RANGE)
     step = 0.2
-    previous = np.zeros(count)
     ground = np.full(count, np.inf)
-    active = np.ones(count, dtype=bool)
-    for index in range(1, int(MAX_RANGE/step)+1):
-        distance = np.minimum(index*step, limit)
-        point = origin+distance[:, None]*direction
-        below = active & (point[:, 2] < scene.ground_z(point[:, 0], point[:, 1])+grass)
-        if below.any():
-            low, high = previous[below].copy(), distance[below].copy()
+    rays = np.arange(count)
+    heading, reach, blade, previous = direction, limit, grass, np.zeros(count)
+    if scene.slope is not None:
+        clear = np.full(count, origin[2]-float(scene.ground_z(origin[0], origin[1])))-blade   # height above the grass
+    for index in range(1, 40*int(MAX_RANGE/step)):
+        if scene.slope is None:
+            distance = np.minimum(index*step, reach)
+        else:
+            # A ray this high above a terrain no steeper than `slope` cannot land sooner.
+            distance = np.minimum(previous+np.maximum(step, 0.9*clear/(np.abs(heading[:, 2])+scene.slope)), reach)
+        point = origin+distance[:, None]*heading
+        height = point[:, 2]-scene.ground_z(point[:, 0], point[:, 1])-blade
+        below = height < 0
+        if below.any() and scene.slope is not None:
+            # The crossing lies within one short step: the terrain is straight over it.
+            ground[rays[below]] = previous[below]+(distance[below]-previous[below])*clear[below]/(clear[below]-height[below])
+        elif below.any():
+            low, high = previous[below], distance[below]
             for _ in range(7):
                 middle = (low+high)/2
-                p = origin+middle[:, None]*direction[below]
-                under = p[:, 2] < scene.ground_z(p[:, 0], p[:, 1])+grass[below]
+                p = origin+middle[:, None]*heading[below]
+                under = p[:, 2] < scene.ground_z(p[:, 0], p[:, 1])+blade[below]
                 high = np.where(under, middle, high)
                 low = np.where(under, low, middle)
-            ground[below] = high
-            active &= ~below
-        active &= distance < limit
-        previous = distance
-        if not active.any():
+            ground[rays[below]] = high
+        keep = ~below & (distance < reach)
+        if not keep.all():
+            rays, heading, reach, blade, distance, height = (a[keep] for a in (rays, heading, reach, blade, distance, height))
+        previous, clear = distance, height
+        if not len(rays) or (scene.slope is None and index >= int(MAX_RANGE/step)):
             break
     take(ground, GROUND)
 

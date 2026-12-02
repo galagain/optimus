@@ -8,7 +8,11 @@ a terrain profile instead of individual points with PCA normals:
    the lowest return of each cell is a ground candidate;
 2. radial pass: walking outwards, a candidate continues the ground if the slope
    from the last accepted one stays below `max_slope_deg`. The reference is the
-   terrain already found, not the horizontal, so a hill is followed;
+   terrain already found, not the horizontal, so a hill is followed.
+   Above the sensor a hill is climbed beam after beam: every beam aimed between
+   the last ground and the candidate would have met the slope on its way. A
+   candidate up there that skips several beams hangs in the air — the underside
+   of a tree crown seen from afar — and is not ground;
 3. ring pass: a candidate far from the median of its neighbours at the same
    range is dropped (wall base, low branch);
 4. every point close enough above the interpolated terrain profile is ground;
@@ -30,8 +34,17 @@ BINS = 76           # FIRST_RANGE * GROWTH**BINS ≈ 100 m
 COLUMN = 0.2
 
 
+def beam_spacing(sector, elevation, default=math.radians(2.0)):
+    """Angle between two neighbouring beams of the sensor, from the scan itself:
+    within a narrow sector, returns pile up at the elevations of the beams."""
+    order = np.lexsort((elevation, sector))
+    step = np.diff(elevation[order])
+    step = step[(np.diff(sector[order]) == 0) & (step > math.radians(0.3)) & (step < math.radians(10))]
+    return float(np.median(step)) if len(step) >= 50 else default
+
+
 def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_deg=2.0,
-                   vegetation=0.35):
+                   vegetation=0.35, skipped_beams=2.6):
     count = len(points)
     mask = np.zeros(count, dtype=bool)
     if count < 50:
@@ -54,6 +67,9 @@ def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_de
     low_r = np.full((sectors, BINS), np.nan)
     low_z.flat[cells] = height[lowest]
     low_r.flat[cells] = radius[lowest]
+    # Elevation of each candidate as the sensor sees it, and how far apart its beams are.
+    low_e = np.arctan2(low_z-origin[2], low_r)
+    skip = skipped_beams*beam_spacing(sector, np.arctan2(relative[:, 2], radius))
 
     near = low_r < 5.0
     if near.sum() < 5:
@@ -65,14 +81,18 @@ def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_de
     accepted = np.zeros((sectors, BINS), dtype=bool)
     reference_r = np.zeros(sectors)
     reference_z = np.full(sectors, seed)
+    reference_e = np.full(sectors, -math.pi/2)        # the ground under the robot
     for index in range(BINS):
-        z, r = low_z[:, index], low_r[:, index]
+        z, r, e = low_z[:, index], low_r[:, index], low_e[:, index]
         valid = ~np.isnan(z)
         gap = np.maximum(np.where(valid, r, 0)-reference_r, 0.3)
         ok = valid & (np.abs(np.where(valid, z, 0)-reference_z) <= slope*gap+0.1)
+        # Higher than the sensor, with beams in between that met nothing: hanging in the air.
+        ok &= ~((np.where(valid, z, 0) > origin[2]+0.3) & (np.where(valid, e, 0)-reference_e > skip))
         accepted[:, index] = ok
         reference_r = np.where(ok, r, reference_r)
         reference_z = np.where(ok, z, reference_z)
+        reference_e = np.where(ok, e, reference_e)
 
     # Ring pass: agreement with the neighbouring sectors at the same range.
     ground_z = np.where(accepted, low_z, np.nan)

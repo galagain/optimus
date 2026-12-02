@@ -11,8 +11,10 @@ let robots = [], focus = null;      // focus: the robot being followed, or null 
 let mode = 'classes', connected = false, framed = false;
 let follow = true, aim = null;      // camera: follows the map until the user moves it
 let spectator = false;              // viewing from another machine: nothing to command, lighter data
-let scene = null, switching = false; // what the server shows: 'live' robots or the local 'demo'
+let scene = null, switching = false; // what the server shows: the 'live' robots or one of the local demos
+let sceneList = [];                 // the scenes the server offers: [{id, label, title}]
 let mission = null;                 // exploration: tasks, zones, state (from /api/state)
+let watch = null;                   // surveillance of a post: perimeter and contacts, when the scene has one
 let missionRows = null, missionMesh = null, missionVersion = 0, missionLoading = false;
 let minimap = null;                 // the raster shown top right, with its screen-to-world mapping
 const rasters = {};                 // minimap rasters, rebuilt only when their data changes
@@ -210,55 +212,140 @@ function marker(robot, labelled) {
     ctx.fillText(robot.name, p[0] + 16, p[1] - 12);
   }
 }
-// Moving objects: box, path, velocity over the next second and speed. The only
-// strong colour of the page.
+// Something that moves: box, path, velocity over the next second and a tag. In
+// `color`: red for what a robot tracks and for strangers, the only strong colour
+// of the page; green for the people of the post.
+function figure(item, color, text, ink, now) {
+  const [sx, sy, sz] = item.size.map(v => Math.max(v, .3)), {x, y, z} = item;
+  const base = [[x - sx / 2, y - sy / 2], [x + sx / 2, y - sy / 2], [x + sx / 2, y + sy / 2], [x - sx / 2, y + sy / 2]];
+  const low = base.map(([a, b]) => project([a, b, z])), top = base.map(([a, b]) => project([a, b, z + sz]));
+  ctx.save();
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  // Path: fades towards its start.
+  const path = item.path || [];
+  for (let i = 1; i < path.length; i++) {
+    ctx.strokeStyle = color; ctx.globalAlpha = .55 * i / path.length; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(...project(path[i - 1])); ctx.lineTo(...project(path[i])); ctx.stroke();
+  }
+  // Pulse on the ground, then the box.
+  const pulse = (now / 1400 + item.id * .37) % 1, centre = project([x, y, z]);
+  const ring = Math.max(8, Math.hypot(sx, sy) * zoom * .7);
+  ctx.globalAlpha = .45 * (1 - pulse); ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.ellipse(centre[0], centre[1], ring * (1 + pulse), ring * (1 + pulse) * Math.sin(elevation), 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.globalAlpha = .14; ctx.fillStyle = color;
+  ctx.beginPath(); low.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.closePath(); ctx.fill();
+  ctx.globalAlpha = .95; ctx.lineWidth = 1.4; ctx.beginPath();
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4;
+    ctx.moveTo(...low[i]); ctx.lineTo(...low[j]);
+    ctx.moveTo(...top[i]); ctx.lineTo(...top[j]); ctx.moveTo(...low[i]); ctx.lineTo(...top[i]);
+  }
+  ctx.stroke();
+  // Where it will be in one second.
+  if (item.speed > .3) {
+    const head = project([x + item.vx, y + item.vy, z]), angle = Math.atan2(head[1] - centre[1], head[0] - centre[0]);
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(...centre); ctx.lineTo(...head); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(...head);
+    ctx.lineTo(head[0] - 8 * Math.cos(angle - .45), head[1] - 8 * Math.sin(angle - .45));
+    ctx.lineTo(head[0] - 8 * Math.cos(angle + .45), head[1] - 8 * Math.sin(angle + .45));
+    ctx.closePath(); ctx.fillStyle = color; ctx.globalAlpha = .95; ctx.fill();
+  }
+  // Tag above the box.
+  const anchor = top.reduce((best, p) => p[1] < best[1] ? p : best, top[0]);
+  ctx.globalAlpha = 1;
+  tag(text, anchor[0], anchor[1] - 26, color, ink);
+  ctx.restore();
+}
+function tag(text, x, y, color, ink) {
+  ctx.font = '600 11px Inter, system-ui, sans-serif';
+  const tw = ctx.measureText(text).width, tx = x - tw / 2 - 7;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.roundRect ? ctx.roundRect(tx, y, tw + 14, 18, 9) : ctx.rect(tx, y, tw + 14, 18); ctx.fill();
+  ctx.fillStyle = ink; ctx.fillText(text, tx + 7, y + 13);
+}
+const kmh = speed => `${(speed * 3.6).toLocaleString('fr-FR', {maximumFractionDigits: 1, minimumFractionDigits: 1})} km/h`;
 function objects(robot, now) {
   if (!fresh(robot)) return;
-  for (const item of movers(robot)) {
-    const [sx, sy, sz] = item.size.map(v => Math.max(v, .3)), {x, y, z} = item;
-    const base = [[x - sx / 2, y - sy / 2], [x + sx / 2, y - sy / 2], [x + sx / 2, y + sy / 2], [x - sx / 2, y + sy / 2]];
-    const low = base.map(([a, b]) => project([a, b, z])), top = base.map(([a, b]) => project([a, b, z + sz]));
-    ctx.save();
-    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    // Path: fades towards its start.
-    const path = item.path || [];
-    for (let i = 1; i < path.length; i++) {
-      ctx.strokeStyle = ACCENT; ctx.globalAlpha = .55 * i / path.length; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(...project(path[i - 1])); ctx.lineTo(...project(path[i])); ctx.stroke();
-    }
-    // Pulse on the ground, then the box.
-    const pulse = (now / 1400 + item.id * .37) % 1, centre = project([x, y, z]);
-    const ring = Math.max(8, Math.hypot(sx, sy) * zoom * .7);
-    ctx.globalAlpha = .45 * (1 - pulse); ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.ellipse(centre[0], centre[1], ring * (1 + pulse), ring * (1 + pulse) * Math.sin(elevation), 0, 0, Math.PI * 2); ctx.stroke();
-    ctx.globalAlpha = .14; ctx.fillStyle = ACCENT;
-    ctx.beginPath(); low.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.closePath(); ctx.fill();
-    ctx.globalAlpha = .95; ctx.lineWidth = 1.4; ctx.beginPath();
-    for (let i = 0; i < 4; i++) {
-      const j = (i + 1) % 4;
-      ctx.moveTo(...low[i]); ctx.lineTo(...low[j]);
-      ctx.moveTo(...top[i]); ctx.lineTo(...top[j]); ctx.moveTo(...low[i]); ctx.lineTo(...top[i]);
-    }
-    ctx.stroke();
-    // Where it will be in one second.
-    if (item.speed > .3) {
-      const head = project([x + item.vx, y + item.vy, z]), angle = Math.atan2(head[1] - centre[1], head[0] - centre[0]);
-      ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(...centre); ctx.lineTo(...head); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(...head);
-      ctx.lineTo(head[0] - 8 * Math.cos(angle - .45), head[1] - 8 * Math.sin(angle - .45));
-      ctx.lineTo(head[0] - 8 * Math.cos(angle + .45), head[1] - 8 * Math.sin(angle + .45));
-      ctx.closePath(); ctx.fillStyle = ACCENT; ctx.globalAlpha = .95; ctx.fill();
-    }
-    // Speed tag above the box.
-    const anchor = top.reduce((best, p) => p[1] < best[1] ? p : best, top[0]);
-    const text = `${(item.speed * 3.6).toLocaleString('fr-FR', {maximumFractionDigits: 1, minimumFractionDigits: 1})} km/h`;
-    ctx.font = '600 11px Inter, system-ui, sans-serif';
-    const tw = ctx.measureText(text).width, tx = anchor[0] - tw / 2 - 7, ty = anchor[1] - 26;
-    ctx.globalAlpha = 1; ctx.fillStyle = ACCENT;
-    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(tx, ty, tw + 14, 18, 9) : ctx.rect(tx, ty, tw + 14, 18); ctx.fill();
-    ctx.fillStyle = '#fff'; ctx.fillText(text, tx + 7, ty + 13);
+  for (const item of movers(robot)) figure(item, ACCENT, kmh(item.speed), '#fff', now);
+}
+
+// --- Watch: the post, its perimeter, and who walks around it ---------------
+const KINDS = {ennemi: {label: 'Ennemi', color: ACCENT, ink: '#fff'}, ami: {label: 'Allié', color: '#3ddc97', ink: '#08090b'},
+               inconnu: {label: 'Inconnu', color: '#d89442', ink: '#08090b'}};
+function perimeter(now) {
+  if (!watch) return;
+  ctx.save(); ctx.lineJoin = 'round';
+  const circle = points => { ctx.beginPath(); (points || []).forEach((point, i) => { const p = project(point); i ? ctx.lineTo(...p) : ctx.moveTo(...p); }); ctx.stroke(); };
+  // The alert circle wakes up while a stranger is inside it.
+  ctx.strokeStyle = ACCENT; ctx.lineWidth = 1.2; ctx.setLineDash([2, 7]);
+  ctx.globalAlpha = watch.alert ? .5 + .35 * Math.sin(now / 220) : .3; circle(watch.rings?.alert);
+  ctx.strokeStyle = '#e8eaed'; ctx.globalAlpha = .38; ctx.lineWidth = 1.2; ctx.setLineDash([9, 7]); circle(watch.rings?.watch);
+  ctx.setLineDash([]);
+  // The post: a small tent, where the supervisor stands.
+  const p = project(watch.post);
+  ctx.globalAlpha = .16; ctx.fillStyle = '#e8eaed'; ctx.beginPath(); ctx.arc(p[0], p[1], 15, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1; ctx.strokeStyle = '#e8eaed'; ctx.lineWidth = 1.6; ctx.beginPath();
+  ctx.moveTo(p[0] - 8, p[1] + 5); ctx.lineTo(p[0], p[1] - 7); ctx.lineTo(p[0] + 8, p[1] + 5); ctx.closePath();
+  ctx.moveTo(p[0], p[1] - 7); ctx.lineTo(p[0], p[1] + 5); ctx.stroke();
+  ctx.font = '500 12px Inter, system-ui, sans-serif'; ctx.fillStyle = 'rgba(232,234,237,.85)'; ctx.fillText('Poste', p[0] + 16, p[1] + 4);
+  const edge = watch.rings?.watch?.[18];      // north of the circle
+  if (edge) { ctx.fillStyle = 'rgba(232,234,237,.5)'; const q = project(edge); ctx.fillText(`${watch.radius_m} m`, q[0] + 8, q[1] - 6); }
+  ctx.restore();
+}
+function contactText(item) {
+  const kind = KINDS[item.kind];
+  if (item.kind === 'ami') return item.name || kind.label;
+  return item.kind === 'ennemi' ? `${kind.label} · ${kmh(item.speed)}` : 'Identification…';
+}
+function contacts(now) {
+  for (const item of watch.contacts) {
+    const kind = KINDS[item.kind];
+    if (!item.lost_s) { figure(item, kind.color, contactText(item), kind.ink, now); continue; }
+    // Out of sight: a fading mark where it was last seen.
+    const p = project([item.x, item.y, item.z]);
+    ctx.save(); ctx.globalAlpha = Math.max(.15, .7 - item.lost_s / 30); ctx.strokeStyle = kind.color; ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.arc(p[0], p[1], 11, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+    ctx.font = '600 12px Inter, system-ui, sans-serif'; ctx.fillStyle = kind.color; ctx.fillText('?', p[0] - 3, p[1] + 4);
+    ctx.font = '500 11px Inter, system-ui, sans-serif';
+    ctx.fillText(`${item.name || kind.label} · perdu de vue ${Math.round(item.lost_s)} s`, p[0] + 16, p[1] + 4);
     ctx.restore();
   }
+}
+// The list under the minimap, strangers first, and the alert at the top of the page.
+function roster() {
+  const panel = $('contacts'), banner = $('alert');
+  panel.hidden = !watch;
+  const alarm = watch?.contacts.find(c => c.alert);
+  banner.hidden = !alarm;
+  if (alarm) banner.textContent = `Ennemi à ${Math.round(alarm.range_m)} m du poste · ${alarm.bearing}`;
+  if (!watch) { panel.dataset.key = ''; return; }
+  const short = id => (store.get(id)?.name || id).split('·').pop().trim();
+  const rows = watch.contacts.map(item => {
+    const who = item.kind === 'ami' && item.name ? item.name : KINDS[item.kind].label;
+    const where = `${Math.round(item.range_m)} m ${item.bearing}`;
+    const seen = item.lost_s ? `perdu ${Math.round(item.lost_s)} s` : item.seen_by.map(short).join(', ');
+    return {item, who, text: `${where} · ${seen}`};
+  });
+  const count = (n, one, many) => n ? `${n} ${n > 1 ? many : one}` : '';
+  const total = [count(watch.counts.ennemi, 'ennemi', 'ennemis'), count(watch.counts.ami, 'allié', 'alliés'),
+                 count(watch.counts.inconnu, 'inconnu', 'inconnus')].filter(Boolean).join(' · ') || 'Aucun contact';
+  const key = total + rows.map(r => `${r.item.id}${r.item.kind}${r.who}${r.text}${r.item.alert}`).join('|');
+  if (panel.dataset.key === key) return;
+  panel.dataset.key = key;
+  const head = document.createElement('div'); head.className = 'head';
+  const title = document.createElement('span'); title.textContent = 'Autour du poste';
+  const sum = document.createElement('span'); sum.textContent = total;
+  head.append(title, sum);
+  panel.replaceChildren(head, ...rows.map(({item, who, text}) => {
+    const row = document.createElement('button'); row.className = 'contact'; row.dataset.kind = item.kind;
+    row.classList.toggle('alert', item.alert); row.classList.toggle('lost', Boolean(item.lost_s));
+    const name = document.createElement('b'); name.textContent = who;
+    const detail = document.createElement('span'); detail.textContent = text;
+    row.append(document.createElement('i'), name, detail);
+    row.title = `${KINDS[item.kind].label}${item.name ? ` (${item.name})` : ''} — suivi depuis ${Math.round(item.followed_s)} s. Cliquer pour y centrer la vue.`;
+    row.onclick = () => { focus = null; follow = false; center = [item.x, item.y, item.z]; zoom = Math.max(zoom, 14); refresh(); };
+    return row;
+  }));
 }
 
 // --- Exploration: what each robot is doing --------------------------------
@@ -426,6 +513,10 @@ function drawMinimap(visible) {
   const toMap = (x, y) => [ox + (x / metres - map.x0 / map.step) * scale, oy + (map.y1 / map.step + 1 - y / metres) * scale];
   map.toWorld = (u, v) => [((u - ox) / scale + map.x0 / map.step) * metres, (map.y1 / map.step + 1 - (v - oy) / scale) * metres];
   c.lineJoin = 'round'; c.lineCap = 'round';
+  const dot = (p, color, alpha = 1) => {
+    c.globalAlpha = .28 * alpha; c.fillStyle = color; c.beginPath(); c.arc(...p, 6, 0, Math.PI * 2); c.fill();
+    c.globalAlpha = alpha; c.beginPath(); c.arc(...p, 2.5, 0, Math.PI * 2); c.fill();
+  };
   for (const robot of visible) {
     const task = taskOf(robot);
     if (task?.goal && task.path?.length) {
@@ -439,12 +530,20 @@ function drawMinimap(visible) {
       c.globalAlpha = 1; c.save(); c.translate(...p); c.rotate(-yaw);
       c.beginPath(); c.moveTo(6.5, 0); c.lineTo(-4, -4.2); c.lineTo(-2, 0); c.lineTo(-4, 4.2); c.closePath(); c.fill(); c.restore();
     }
-    if (!fresh(robot)) continue;
-    for (const item of movers(robot)) {
-      const p = toMap(item.x, item.y);
-      c.globalAlpha = .28; c.fillStyle = ACCENT; c.beginPath(); c.arc(...p, 6, 0, Math.PI * 2); c.fill();
-      c.globalAlpha = 1; c.beginPath(); c.arc(...p, 2.5, 0, Math.PI * 2); c.fill();
+    if (!fresh(robot) || watch) continue;
+    for (const item of movers(robot)) dot(toMap(item.x, item.y), ACCENT);
+  }
+  if (watch) {
+    c.strokeStyle = '#e8eaed'; c.lineWidth = 1; c.globalAlpha = .45;
+    for (const [name, dash] of [['alert', [2, 4]], ['watch', [5, 4]]]) {
+      c.setLineDash(dash); c.beginPath();
+      (watch.rings?.[name] || []).forEach((point, i) => i ? c.lineTo(...toMap(point[0], point[1])) : c.moveTo(...toMap(point[0], point[1])));
+      c.stroke();
     }
+    c.setLineDash([]); c.globalAlpha = 1;
+    const p = toMap(watch.post[0], watch.post[1]);
+    c.beginPath(); c.moveTo(p[0] - 5, p[1] + 3.5); c.lineTo(p[0], p[1] - 4.5); c.lineTo(p[0] + 5, p[1] + 3.5); c.closePath(); c.stroke();
+    for (const item of watch.contacts) dot(toMap(item.x, item.y), KINDS[item.kind].color, item.lost_s ? .35 : 1);
   }
   c.globalAlpha = 1;
 }
@@ -459,8 +558,10 @@ function draw() {
   if (!renderer?.draw(list, view, grounds)) software(list, view, grounds);
   for (const robot of visible) path(robot);
   const now = performance.now();
+  perimeter(now);
   tasks(now);
-  for (const robot of visible) objects(robot, now);
+  // With a watch, each person is drawn once, as the contact the fleet agreed on.
+  if (watch) contacts(now); else for (const robot of visible) objects(robot, now);
   for (const robot of visible) marker(robot, visible.length > 1);
   explored();
   drawMinimap(visible);
@@ -483,7 +584,8 @@ function draw() {
     $('scale-low').textContent = `${format(view.low)} m`; $('scale-high').textContent = `${format(view.high)} m`;
   }
   // Keep the pulse of moving objects alive between two polls.
-  if (easing || visible.some(r => fresh(r) && movers(r).length) || (mission?.active && robots.some(r => taskOf(r)?.goal))) requestDraw();
+  if (easing || watch?.contacts.length || visible.some(r => fresh(r) && movers(r).length)
+      || (mission?.active && robots.some(r => taskOf(r)?.goal))) requestDraw();
 }
 
 // --- Robots: one card and one live view each ------------------------------
@@ -640,15 +742,26 @@ function refresh() {
     const on = !hidden.has(Number(button.dataset.class));
     button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on));
   }
-  const toggle = $('scene');
-  toggle.hidden = spectator || scene === null;
-  toggle.classList.toggle('on', scene === 'demo'); toggle.disabled = switching;
-  toggle.querySelector('span').textContent = switching ? 'Changement…' : scene === 'demo' ? 'Quitter la démo' : 'Démo';
-  toggle.title = scene === 'demo' ? 'Revenir aux robots en direct' : 'Passer sur la démo locale : un quartier simulé, trois robots, rien n’est envoyé aux vrais robots';
+  // Scenes: the robots in direct, or one of the local demos. One button each.
+  const scenes = $('scenes');
+  scenes.hidden = spectator || scene === null || sceneList.length < 2;
+  if (scenes.dataset.key !== sceneList.map(item => item.id).join()) {
+    scenes.dataset.key = sceneList.map(item => item.id).join();
+    scenes.replaceChildren(...sceneList.map(item => {
+      const choice = document.createElement('button');
+      choice.dataset.scene = item.id; choice.textContent = item.label; choice.title = item.title;
+      choice.onclick = () => changeScene(item.id);
+      return choice;
+    }));
+  }
+  for (const choice of scenes.children) {
+    choice.classList.toggle('on', choice.dataset.scene === scene); choice.disabled = switching;
+    choice.setAttribute('aria-pressed', String(choice.dataset.scene === scene));
+  }
   const button = $('explore');
   button.hidden = !mission?.available || spectator;
   $('reset').hidden = spectator;      // only the machine that runs the viewer commands
-  button.parentElement.hidden = button.hidden && toggle.hidden;      // no empty group, no stray separator
+  button.parentElement.hidden = button.hidden;      // no empty group, no stray separator
   $('title').title = spectator ? 'Afficher ou masquer les robots — vous êtes spectateur, en lecture seule' : 'Afficher ou masquer les robots';
   if (mission?.available) {
     button.classList.toggle('live', mission.active);
@@ -658,7 +771,7 @@ function refresh() {
   }
   document.querySelector('[data-mode=explore]').hidden = !mission?.available;
   document.querySelector('[data-mode=rgb]').hidden = !robots.some(r => r.camera?.supported);
-  cards(); requestDraw();
+  cards(); roster(); requestDraw();
 }
 
 // --- Data -----------------------------------------------------------------
@@ -705,7 +818,7 @@ async function loadMap(robot) {
 function forget() {
   store.clear(); muted.clear(); robots = []; focus = null;
   $('robots').replaceChildren();
-  mission = null; missionRows = null; missionMesh = null; missionVersion = 0;
+  mission = null; missionRows = null; missionMesh = null; missionVersion = 0; watch = null;
   rasters.mission = rasters.elevation = null; minimap = null;
   framed = false; follow = true; aim = null;
   renderer?.forget();
@@ -717,8 +830,10 @@ async function poll() {
     const state = await response.json();
     mission = state.exploration || null;
     spectator = state.viewer?.local === false;
+    sceneList = state.scenes || [];
     if (scene !== null && state.scene !== scene) forget();     // other robots, another world: start clean
     if (state.scene !== scene) { scene = state.scene; mode = scene === 'demo' ? 'explore' : 'classes'; }
+    watch = state.watch || null;
     robots = state.robots.map(status => {
       let robot = store.get(status.id);
       if (!robot) { robot = {}; store.set(status.id, robot); }
@@ -783,16 +898,16 @@ $('reset').onclick = async () => {
   framed = false; follow = true; aim = null; focus = null;
   refresh();
 };
-// Live robots or the local demo: one button, on the machine that runs the viewer.
-$('scene').onclick = async () => {
-  if (switching) return;
+// Live robots or a local demo: chosen on the machine that runs the viewer.
+async function changeScene(next) {
+  if (switching || next === scene) return;
   switching = true; refresh();
   try {
     await fetch('/api/scene', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                               body: JSON.stringify({scene: scene === 'demo' ? 'live' : 'demo'}), signal: AbortSignal.timeout(30000)});
+                               body: JSON.stringify({scene: next}), signal: AbortSignal.timeout(30000)});
   } catch (error) { console.error(error); }
   switching = false; refresh();
-};
+}
 // Escape always stops the robots, wherever the focus is.
 addEventListener('keydown', event => { if (event.key === 'Escape' && mission?.active && !spectator) command('stop'); });
 for (const button of document.querySelectorAll('[data-class]')) button.onclick = () => {

@@ -78,13 +78,35 @@ détection (`tools/evaluate_detection.py`).
   voitures (`Patrol`) y suivent des circuits fermés à virages réguliers, sans jamais
   sauter ; ils s'arrêtent quand un robot est sur leur chemin, puis repartent.
   Chaque robot voit les autres robots et ne peut pas les traverser.
-- **Deux mondes** : `campus` (défaut), un quartier de 90 × 60 m avec six bâtiments,
-  une avenue et son rond-point, quatre rues, un périphérique, deux voitures et
-  quatre piétons ; `yard`, une cour de 64 × 22 m, gardée pour les tests. Le choix
-  se fait par `"scene"` sur les robots.
+- **Trois mondes**, choisis par `"scene"` sur les robots :
+  - `campus` (défaut, démo 1) : un quartier de 90 × 60 m avec six bâtiments, une
+    avenue et son rond-point, quatre rues, un périphérique, deux voitures et
+    quatre piétons ;
+  - `camp` (démo 2) : une tente dans une clairière, au milieu d'une forêt ouverte
+    — 520 arbres, 70 rochers, 14 troncs couchés jusqu'à 95 m, aucun mur. Deux
+    personnes du bivouac (la Sentinelle, l'Éclaireur) et trois étrangers y font
+    chacun leur ronde. Les arbres sont semés au hasard (graine fixe), jamais sur
+    un chemin ni dans la clairière, et assez espacés pour qu'un robot passe ;
+  - `yard` : une cour de 64 × 22 m, gardée pour les tests.
+- **Balises** : les personnes du bivouac portent une balise ; `World.badges()` donne
+  leur position, et `DemoSource.badges()` la transmet. C'est ce qui permet à la
+  surveillance de les reconnaître ([surveillance/README.md](../surveillance/README.md)).
+- **Cadence** : `"rate_hz"` scans par seconde (5 par défaut ; 4 dans la forêt, pour
+  garder de la marge quand la carte dépasse le million de points).
 - **Les robots** obéissent aux commandes de vitesse (`"drive": true`, modèle
   unicycle, arrêtés par les murs) à partir de `"start": [x, y, cap en degrés]`.
   Une commande vieille d'une demi-seconde est abandonnée.
 
-La simulation est limitée par le processeur : avec trois robots, chaque LiDAR
-simulé tourne à 2,5–3 scans par seconde.
+**Vitesse.** Un scan simulé coûtait 115 ms dans le quartier ; il en coûte 15, et
+23 dans la forêt, si bien que les trois LiDAR tournent à leurs 5 scans par
+seconde. Deux raccourcis, activés par scène (`Scene(slope=…, cull=True)`), qui ne
+changent pas la géométrie (vérifié par un test) :
+
+- chaque objet n'est essayé que contre les rayons qui pointent vers lui (une
+  fenêtre d'azimut), et seulement s'il est à portée ;
+- un rayon qui est à une hauteur *h* au-dessus d'un terrain de pente bornée ne
+  peut pas toucher le sol avant une distance connue : il la franchit d'un coup au
+  lieu d'avancer par pas de 20 cm.
+
+Sans ces deux réglages, une scène est lancée comme avant, au point près : les
+séquences étiquetées de `tools/evaluate_detection.py` n'ont pas bougé.

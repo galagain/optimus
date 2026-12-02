@@ -24,13 +24,14 @@
 
 <canvas id="minimap" hidden aria-label="Carte vue de dessus. Cliquer pour y centrer la vue."></canvas>
 
+<aside id="contacts" aria-label="Contacts autour du poste" hidden></aside>
+<p id="alert" role="alert" hidden></p>
+
 <p id="empty" role="status">En attente d’un robot</p>
 
 <div class="bar" role="toolbar" aria-label="Affichage">
+  <div class="group" id="scenes" role="group" aria-label="Scène" hidden></div>
   <div class="group">
-    <button id="scene" hidden>
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 12.5v-6l3-2 2.5 2v6M8 12.5V4l5.5 2.5v6M1.5 12.5h13"/></svg><span>Démo</span>
-    </button>
     <button id="explore" hidden aria-pressed="false">
       <svg viewBox="0 0 16 16" aria-hidden="true"><path class="play" d="M5 3.5v9l7-4.5z"/><path class="stop" d="M4.5 4.5h7v7h-7z"/></svg><span>Explorer</span>
     </button>

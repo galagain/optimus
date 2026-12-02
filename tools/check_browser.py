@@ -1,7 +1,7 @@
 """Browser smoke check through Firefox Marionette.
 
     firefox --headless --marionette --no-remote --profile "$PWD/browser-profile" &
-    python3 tools/check_browser.py [screenshot.png]
+    python3 tools/check_browser.py [screenshot.png] [http://127.0.0.1:8091] [seconds to wait first]
 
 Loads the page, exercises every control and fails on a JavaScript error.
 """
@@ -54,9 +54,9 @@ receive()
 command('WebDriver:NewSession', {})
 try:
     command('WebDriver:SetWindowRect', {'width': 1440, 'height': 900})
-    command('WebDriver:Navigate', {'url': 'http://127.0.0.1:8090'})
+    command('WebDriver:Navigate', {'url': sys.argv[2] if len(sys.argv) > 2 else 'http://127.0.0.1:8090'})
     script('window.__errors=[]; addEventListener("error", e=>__errors.push(String(e.message))); return 1')
-    time.sleep(8)
+    time.sleep(float(sys.argv[3]) if len(sys.argv) > 3 else 8)
     state = script('return {live: document.getElementById("status").classList.contains("live"),'
                    'count: document.getElementById("count").textContent,'
                    'robots: [...document.querySelectorAll(".robot")].map(e => e.id + ":" + e.className)}')

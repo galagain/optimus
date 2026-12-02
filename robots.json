@@ -1,6 +1,8 @@
 {
   "host": "0.0.0.0",
   "port": 8090,
+  "label": "Isaac Sim",
+  "title": "Les robots de la simulation Isaac Sim, en direct (Zenoh)",
   "robots": [
     {
       "id": "scout",

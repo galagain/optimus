@@ -23,7 +23,11 @@ Le terrain est suivi depuis le robot vers l'extérieur, au lieu d'ajuster un pla
    candidat ;
 2. passe radiale : en s'éloignant, un candidat prolonge le sol si la pente depuis
    le dernier accepté reste sous `ground_max_slope_deg` (30°). La référence est le
-   terrain déjà trouvé, donc une colline est suivie ;
+   terrain déjà trouvé, donc une colline est suivie. Au-dessus du capteur, une
+   colline se gravit nappe après nappe : toute nappe pointée entre le dernier sol
+   et le candidat aurait rencontré la pente. Un candidat là-haut qui saute
+   plusieurs nappes est suspendu en l'air — le dessous d'un houppier vu de loin —
+   et n'est pas du sol. L'écart entre nappes est mesuré sur le scan lui-même ;
 3. passe en anneau : un candidat loin de la médiane de ses voisins à la même
    distance est retiré (pied de mur, branche basse) ;
 4. tout point proche du profil obtenu est du sol (`ground_tolerance_m`, 0,15 m) ;

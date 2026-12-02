@@ -1,8 +1,9 @@
-# Optimus — flotte LiDAR : carte commune, objets mobiles, exploration
+# Optimus — flotte LiDAR : carte commune, objets mobiles, exploration, surveillance
 
 Un site web local qui montre en direct ce que voient plusieurs robots équipés
 d'un LiDAR, fusionne leurs cartes, repère ce qui bouge, et peut envoyer les
-robots explorer d'eux-mêmes ce qui n'a pas encore été vu.
+robots explorer d'eux-mêmes ce qui n'a pas encore été vu, puis faire des rondes
+autour d'un poste pour signaler qui s'en approche.
 
 - **Voir** : nuage de points cumulé par robot, classé en sol / statique /
   dynamique ; carte d'élévation ; objets mobiles suivis avec leur vitesse.
@@ -10,8 +11,12 @@ robots explorer d'eux-mêmes ce qui n'a pas encore été vu.
   continu pour qu'un changement de repère ne les dédouble pas.
 - **Explorer** : une carte de traversabilité partagée, des zones à découvrir
   réparties entre les robots, des trajets et des commandes de vitesse.
-- **Montrer** : une démo locale (un quartier simulé, trois robots) lancée d'un
-  bouton, sans aucun robot réel.
+- **Surveiller** : des rondes dans un rayon donné autour d'un poste ; les
+  personnes vues par les robots deviennent des contacts, identifiés comme alliés
+  ou ennemis, avec une alerte quand un ennemi entre dans le cercle intérieur.
+- **Montrer** : deux démos locales lancées d'un bouton, sans aucun robot réel —
+  un quartier simulé à explorer (Démo 1), un bivouac en forêt à surveiller
+  (Démo 2).
 
 ## Démarrer
 
@@ -19,15 +24,17 @@ Machine prévue : Linux ARM64 (NVIDIA Jetson / Thor), Python 3.12, `g++`, NumPy.
 
 ```bash
 python3 tools/install_dependencies.py    # une fois : SciPy et Zenoh dans vendor/
-./run_local.sh robots.demo.json          # la démo, sans robot : http://localhost:8091
+./run_local.sh robots.demo.json          # démo 1, le quartier, sans robot : http://localhost:8091
+./run_local.sh robots.camp.json          # démo 2, le bivouac en forêt
 ./run_local.sh                           # les robots de robots.json : http://localhost:8090
 PORT=8091 ./run_local.sh                 # idem sur un autre port
 ./start.sh                               # dans le conteneur ROS 2, pour les robots reçus par ROS
 ```
 
 `run_local.sh` compile le module natif au besoin, puis lance `python3 -m
-viewer.server`. Le bouton **Démo** de la page passe des robots en direct à la
-démo et inversement, sans relancer.
+viewer.server`. Trois boutons de la page passent d'une scène à l'autre sans
+relancer : les robots en direct (ici **Isaac Sim**, le nom donné par `"label"`
+dans `robots.json`), **Démo 1** et **Démo 2**.
 
 ## Organisation
 
@@ -38,13 +45,14 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [viewer/](viewer/) | Le serveur HTTP, le traitement de chaque robot, la page web | [viewer/README.md](viewer/README.md) |
 | [perception/](perception/) | Du scan à la carte : sol, dynamique, élévation, objets, cohérence, caméra | [perception/README.md](perception/README.md) |
 | [sources/](sources/) | D'où viennent les scans : ROS 2, Zenoh, monde simulé de la démo | [sources/README.md](sources/README.md) |
-| [exploration/](exploration/) | Carte de traversabilité, répartition des zones, trajets, conduite | [exploration/README.md](exploration/README.md) |
+| [exploration/](exploration/) | Carte de traversabilité, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
+| [surveillance/](surveillance/) | Garde d'un poste : contacts de la flotte, alliés et ennemis, alerte | [surveillance/README.md](surveillance/README.md) |
 | [tools/](tools/) | Outils en ligne de commande : dépendances, enregistrement, évaluation, vidéo | [tools/README.md](tools/README.md) |
 | [tests/](tests/) | Tests automatiques de chaque partie | [tests/README.md](tests/README.md) |
 | [docs/](docs/) | Rapport de stage et documents historiques | [docs/README.md](docs/README.md) |
 
-À la racine : `robots.json` (les robots en direct), `robots.demo.json` (la démo),
-`run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
+À la racine : `robots.json` (les robots en direct), `robots.demo.json` (démo 1, le
+quartier), `robots.camp.json` (démo 2, le bivouac), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
 dépendances de `vendor/`).
 
 ## Comment ça marche
@@ -61,7 +69,10 @@ dépendances de `vendor/`).
         │  5. objets mobiles              objects.Tracker
         ▼
   Explorer, un pour la flotte                                   exploration/explore.py
-        │  carte de traversabilité commune → zones → trajets → cmd_vel
+        │  carte de traversabilité commune → zones, puis rondes → trajets → cmd_vel
+        │
+  Watch, si la scène a un poste à garder                        surveillance/watch.py
+        │  objets suivis par tous les robots → contacts → allié / ennemi → alerte
         ▼
   serveur HTTP → page web                                       viewer/server.py, viewer/web/
 ```
@@ -78,8 +89,10 @@ Réglages généraux :
 |---|---|
 | `host` | `127.0.0.1` : site visible de cette machine seulement ; `0.0.0.0` : visible du réseau local, en lecture seule pour les autres machines |
 | `port` | port du site (remplacé par la variable `PORT`) |
+| `label`, `title` | nom et infobulle du bouton de cette scène dans la page (« Isaac Sim ») |
 | `ground_workers` | processus de calcul du sol (3) |
 | `exploration` | réglages de l'exploration, voir [exploration/README.md](exploration/README.md) |
+| `surveillance` | présent : un poste est gardé ; voir [surveillance/README.md](surveillance/README.md) |
 | `robots` | la liste des robots, ci-dessous |
 
 Par robot, l'essentiel :
@@ -94,6 +107,7 @@ Par robot, l'essentiel :
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
 | `camera` | active la caméra (option, éteinte par défaut) |
+| `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
 décrits dans [perception/README.md](perception/README.md).
@@ -102,11 +116,16 @@ décrits dans [perception/README.md](perception/README.md).
 
 - **Optimus** (en haut à gauche) : affiche ou masque la liste des robots. Chaque
   carte montre le scan en direct du robot et sa tâche ; un clic la suit.
-- **Barre du bas** : Démo / Quitter la démo · Explorer / Arrêter · couleurs
+- **Barre du bas** : Isaac Sim / Démo 1 / Démo 2 · Explorer / Arrêter · couleurs
   (Classes, Élévation, Exploration, Robots) · recentrer, exporter en PLY,
   réinitialiser la carte.
 - **Mini-carte** (en haut à droite) : tout le terrain vu de dessus ; un clic y
   centre la vue. **m² explorés** en bas à gauche.
+- **Poste gardé** (démo 2) : le poste et ses deux cercles sur la carte, chaque
+  personne dans une boîte à sa couleur (rouge : ennemi, vert : allié, orange : en
+  cours d'identification), la liste des contacts sous la mini-carte (distance et
+  direction depuis le poste, robot qui le voit ; un clic y centre la vue) et une
+  alerte en haut de page.
 - Souris : glisser pour tourner, Maj + glisser ou clic droit pour déplacer,
   molette pour zoomer. Échap arrête les robots.
 
@@ -117,8 +136,9 @@ Détails dans [viewer/README.md](viewer/README.md).
 - Rien ne bouge sans `"explore": true` et `"cmd_vel_topic"` sur le robot, ni
   avant un clic sur **Explorer**. Un robot que le programme ne conduit pas ne
   reçoit aucun message, pas même un zéro.
-- Seule la machine qui fait tourner le site peut commander ; les autres machines
-  du réseau sont spectatrices.
+- Seule la machine qui fait tourner le site peut commander et changer de scène,
+  qu'elle ouvre le site par `localhost` ou par sa propre adresse réseau ; les
+  autres machines du réseau sont spectatrices.
 - Le simulateur garde la dernière commande reçue : le programme envoie des zéros
   à chaque arrêt, et un processus séparé arrête les robots s'il meurt en pleine
   conduite ([exploration/README.md](exploration/README.md), « Sécurité »).
@@ -142,3 +162,6 @@ python3 -m unittest tests.test_explore         # une seule partie
   et par le rendu logiciel de secours.
 - Les résultats chiffrés viennent de scènes simulées ; ils restent à confirmer sur
   des enregistrements de vrais robots.
+- Un LiDAR ne distingue pas un allié d'un ennemi. Dans la démo 2, les alliés
+  portent une balise simulée ; sur de vrais robots il faudrait de vraies balises,
+  ou une caméra et un classifieur.
