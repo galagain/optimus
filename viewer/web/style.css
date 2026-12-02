@@ -19,6 +19,8 @@ body { background: radial-gradient(ellipse at 50% 40%, #101318, var(--bg) 75%); 
 canvas#cloud, canvas#map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
 canvas#cloud { pointer-events: none; }
 canvas#map { touch-action: none; cursor: grab; outline: none; }
+canvas#map.aim { cursor: crosshair; }      /* a robot is picked: the next click sends it there */
+canvas#map.over { cursor: pointer; }       /* over a robot that can be picked */
 canvas#map:active { cursor: grabbing; }
 
 button {
@@ -74,7 +76,9 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
 .robot .task[data-status=enclosed] i, .robot .task[data-status=notice] i { background: #d89442; }
 .robot .task[data-status=notice] { color: var(--text); }
 .robot .task[data-status=nolidar] i, .robot .task[data-status=nopose] i { background: var(--dynamic); }
-.robot .task[data-status=done] i { background: #3ddc97; }
+.robot .task[data-status=done] i, .robot .task[data-status=reached] i { background: #3ddc97; }
+.robot .task[data-status=nearest] i, .robot .task[data-status=unreachable] i { background: #d89442; }
+.robot.picked { box-shadow: 0 0 0 1px var(--robot); border-color: var(--robot); }
 @keyframes beat { 50% { opacity: .35; } }
 .robot .eye, .robot .cam {
   position: absolute; top: 5px; right: 5px; padding: 5px; border-radius: 6px; color: var(--text);
@@ -120,6 +124,16 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
 #fit, #export, #reset { padding: 7px 8px; }
 #reset span:empty { display: none; }
 #reset.armed { color: var(--bg); background: var(--text); padding-right: 11px; }
+
+/* The robot picked to be sent somewhere: what the next click on the map does. */
+#order { position: fixed; left: 50%; bottom: 78px; transform: translateX(-50%); display: flex; align-items: center;
+         gap: 9px; padding: 4px 5px 4px 13px; border-radius: 999px; white-space: nowrap; max-width: calc(100vw - 24px);
+         background: var(--panel); border: 1px solid var(--robot); backdrop-filter: blur(14px); }
+#order i { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--robot); }
+#order span { overflow: hidden; text-overflow: ellipsis; }
+#order button { padding: 5px 9px; border-radius: 999px; }
+#order-release { color: var(--text); background: rgba(255, 255, 255, .09); }
+#order-close { padding: 5px 6px; }
 
 #count, #explored {
   position: fixed; bottom: 28px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
@@ -170,8 +184,23 @@ header { position: fixed; top: 12px; left: 13px; letter-spacing: .02em; }
   .robot { width: 132px; }
   #count, #explored, #contacts { display: none; }
   #alert { top: 54px; }
+  #order { bottom: auto; top: 92px; }
   #minimap { width: 132px; height: 99px; top: 12px; right: 12px; }
   .bar { bottom: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 [hidden] { display: none !important; }
+
+#semantic-panel {
+  position: fixed; right: 18px; bottom: 86px; width: min(216px, 42vw);
+  max-height: 60vh; overflow-y: auto; padding: 10px; border-radius: 10px;
+  background: var(--panel); border: 1px solid var(--line); font-size: 12px;
+}
+#semantic-panel[hidden], #semantic-panel img[hidden] { display: none; }
+#semantic-masks figure { margin: 0 0 8px; }
+#semantic-masks figcaption { margin-bottom: 4px; font-weight: 600; }
+#semantic-masks img { display: block; width: 100%; object-fit: fill; image-rendering: pixelated; }
+#semantic-masks small { display: block; margin-top: 3px; color: var(--muted); }
+#semantic-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+#semantic-legend span { display: inline-flex; gap: 5px; align-items: center; }
+#semantic-legend i { width: 8px; height: 8px; border-radius: 2px; }

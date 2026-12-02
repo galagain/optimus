@@ -1,6 +1,7 @@
-"""Traversability map, frontiers, task allocation, path search and obstacle fading."""
+"""Traversability map, frontiers, task allocation, path search, orders by hand and obstacle fading."""
 import math
 import struct
+import threading
 import unittest
 import numpy as np
 from exploration import explore
@@ -104,6 +105,101 @@ class MapTests(unittest.TestCase):
         self.assertLess(west[0], -6)
         self.assertGreater(east[0], 6)
         self.assertNotEqual(chosen[0][0], chosen[1][0])
+
+
+class Stand:
+    """Stands in for a robot's worker and its source: a pose and a clock."""
+
+    def __init__(self, name, x, y):
+        self.config, self.source, self.clock = dict(id=name), self, 0.0
+        self.pose = (x, y, 0.0, 0.0)
+
+    def latest_pose(self):
+        return (*self.pose, self.clock, 0.0)
+
+
+class OrderTests(unittest.TestCase):
+    """A robot sent to a point by hand. The planner alone: no thread, no robot."""
+    config = dict(explore.DEFAULTS)
+
+    def setUp(self):
+        wall = lambda x, y: (np.abs(x-4) < .2) & (np.abs(y) < 3)
+        self.robot = Stand('a', 0.0, 0.0)
+        self.grid = explore.build_map([columns(walls=[wall])], CELL, [robot(0, 0)], self.config)
+        self.task = explore.Task(self.robot, self.config)
+        fleet = self.fleet = explore.Explorer.__new__(explore.Explorer)
+        fleet.config, fleet.tasks, fleet.grid, fleet.active = self.config, {'a': self.task}, self.grid, False
+        fleet.lock, fleet.wake = threading.Lock(), threading.Event()
+
+    def plan(self):
+        """One planning cycle for the robot, from where it stands."""
+        dist, parent = dijkstra(self.grid.cost, self.grid.index(*self.robot.pose[:2]))
+        search = dict(dist=dist, parent=parent, cost=self.grid.cost)
+        self.fleet.pursue(self.task, search, self.task.manual, self.grid, self.robot.pose, now=0.0)
+        return self.task.public()
+
+    def test_robot_goes_round_the_wall_to_the_point_and_stays_there(self):
+        self.assertTrue(self.fleet.goto('a', 7.0, 0.0))                   # behind the wall
+        self.assertTrue(self.fleet.wake.is_set())                         # planned at once, not a second later
+        state = self.plan()
+        self.assertEqual((state['status'], state['kind'], state['manual'][:2]), ('moving', 'goto', [7.0, 0.0]))
+        self.assertLess(math.dist(state['path'][-1][:2], (7.0, 0.0)), 0.2)
+        self.assertGreater(state['remaining'], 10.0)                      # 7 m straight through the wall, more around it
+        cells = [self.grid.index(x, y) for x, y, _ in state['path']]
+        for a, b in zip(cells, cells[1:]):
+            self.assertTrue(explore.line_free(self.grid.cost, a, b))
+        # Not there yet when a zone would count as looked at: a point is where the robot must stand.
+        self.robot.pose = (6.3, 0.1, 0.0, 0.0)
+        self.assertEqual(self.plan()['status'], 'moving')
+        self.robot.pose = (6.7, 0.1, 0.0, 0.0)
+        state = self.plan()
+        self.assertEqual((state['status'], state['path'], state['manual'][:2]), ('reached', [], [7.0, 0.0]))
+        self.robot.pose = (0.0, 0.0, 0.0, 0.0)                            # wherever it is afterwards, it has arrived
+        self.assertEqual(self.plan()['status'], 'reached')
+
+    def test_point_that_cannot_be_reached_is_approached(self):
+        self.fleet.goto('a', 14.0, 0.0)                                   # 4 m beyond what is mapped
+        state = self.plan()
+        self.assertEqual(state['status'], 'moving')
+        goal = state['goal'][:2]
+        self.assertAlmostEqual(goal[0], 9.9, delta=0.3)                   # the edge of the known ground, straight ahead
+        self.assertAlmostEqual(goal[1], 0.0, delta=0.3)
+        # The goal does not hop to a cell that is barely closer on the next map…
+        dist, _ = dijkstra(self.grid.cost, self.grid.index(0, 0))
+        other = explore.reachable_near(dist, self.grid, 14.0, 1.0)
+        self.assertNotEqual(self.grid.world(*other), tuple(self.task.manual['goal']))
+        self.assertEqual(self.grid.world(*explore.reachable_near(dist, self.grid, 14.0, 1.0, self.task.manual['goal'])),
+                         tuple(self.task.manual['goal']))
+        # …and once there, the robot is as close as it can get.
+        self.robot.pose = (goal[0]-0.2, goal[1], 0.0, 0.0)
+        self.assertEqual(self.plan()['status'], 'nearest')
+
+    def test_robot_that_makes_no_progress_gives_up(self):
+        self.fleet.goto('a', 7.0, 0.0)
+        self.assertEqual(self.plan()['status'], 'moving')
+        self.robot.clock = self.config['patience_s']-1
+        self.assertEqual(self.plan()['status'], 'moving')
+        self.robot.clock = self.config['patience_s']+1
+        state = self.plan()
+        self.assertEqual((state['status'], state['path']), ('unreachable', []))
+
+    def test_order_stands_until_taken_back(self):
+        fleet, task = self.fleet, self.task
+        self.assertFalse(fleet.goto('nobody', 1.0, 1.0))                  # not a robot this program drives
+        self.assertFalse(fleet.goto('a', float('nan'), 1.0))
+        self.assertIsNone(task.manual)
+        fleet.goto('a', 7.0, 0.0)
+        first = task.manual
+        fleet.goto('a', -5.0, 2.0)                                        # another point replaces the first
+        self.assertIsNot(task.manual, first)
+        self.assertEqual(task.public()['manual'][:2], [-5.0, 2.0])
+        self.assertTrue(fleet.release('a'))
+        self.assertIsNone(task.manual)
+        for take_back in (fleet.start, fleet.stop):                       # the whole fleet explores, or stops
+            fleet.goto('a', 7.0, 0.0)
+            take_back()
+            self.assertIsNone(task.manual)
+        self.assertEqual((fleet.active, task.status), (False, 'paused'))
 
 
 class ObstacleTests(unittest.TestCase):

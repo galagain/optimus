@@ -32,7 +32,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Points colorés par la caméra (option) |
 | `GET /api/camera/<id>` | Dernière image de la caméra, réduite (option) |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe) |
-| `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` |
+| `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "demo" \| "camp"}` |
 
 Classes des points : 0 indéterminé, 1 sol, 2 statique, 3 dynamique. Les en-têtes
@@ -93,6 +93,14 @@ une modification.
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son
   objectif étiqueté ; les zones restantes sont en petits points.
+- **Ordres à la main.** Un clic sur un robot que la page peut conduire (sur la
+  carte, ou sur sa fiche) le choisit ; le clic suivant sur la carte est son ordre
+  (`goto`). Un clic se distingue d'un glisser à ce que le pointeur n'a pas bougé de
+  plus de 4 pixels. Le point visé est celui du terrain sous le curseur : la vue
+  n'ayant pas de perspective, un pixel est une droite à travers la scène, parcourue
+  de haut en bas jusqu'à passer sous le sol de la carte d'exploration (`pick`).
+  Le point demandé reste marqué d'un losange ; le bouton Explorer affiche
+  « Arrêter » tant qu'un robot est en route, même si la flotte n'explore pas.
 - **Poste gardé.** Quand l'état contient `watch`, la page dessine le poste, son
   périmètre et son cercle d'alerte posés sur le terrain, et remplace les objets
   suivis robot par robot par les *contacts* de la flotte : chaque personne une
@@ -100,3 +108,18 @@ une modification.
   d'identification), avec une marque estompée là où un contact a été perdu de
   vue. La liste sous la mini-carte et l'alerte en haut de page en découlent.
 - **Réinitialiser** demande un second clic dans les trois secondes.
+
+### Visualisation sémantique
+
+Dans le Python qui exécute le serveur, installer les dépendances et les poids une fois depuis la racine du dépôt.
+
+```sh
+python -m pip install 'onnxruntime>=1.20,<2' 'Pillow>=10'
+python tools/install_semantic_model.py
+```
+
+Ouvrir **Visualisation sémantique** sur la machine du visualiseur. Chaque caméra RGB affiche son masque indexé. Les couleurs de la légende correspondent aux mêmes classes dans le nuage et l’export PLY conserve leur identifiant dans `classification`. Les démos LiDAR intégrées ne fournissent pas d’images RGB.
+
+Le serveur charge SegFormer-B0 à la première prédiction. Seules les requêtes `POST /api/semantic` de la vue active lancent une inférence. Changer de vue ou masquer la page arrête les nouvelles demandes. Un calcul déjà lancé peut finir. Les images restent sur la machine. [Modèle SegFormer-B0 ADE20K](https://huggingface.co/nvidia/segformer-b0-finetuned-ade-512-512) · [Poids ONNX](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512)
+
+La caméra peut afficher son masque avant l’arrivée du LiDAR. Pour colorer un point, il faut une calibration, une transformation vers le repère optique et une image à moins de 120 ms du scan. Les points hors champ gardent la couleur de fond du nuage. Si plusieurs retours tombent sur un pixel, le plus proche reçoit la classe. La carte conserve l’observation la plus proche par voxel de 5 cm.

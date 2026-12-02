@@ -23,8 +23,13 @@ With `"patrol": true` the robots do not stop once everything is explored: they
 make rounds. The area is cut into squares; a robot without a zone goes to the
 square nobody has come near for longest, and the others keep away from it.
 
+A robot can also be sent to a point by hand (`goto`): it leaves the shared tasks,
+drives to the reachable cell closest to that point and stays there until it is
+told otherwise (another point, `release`, `start` or `stop`).
+
 Nothing moves unless a robot has `"explore": true` in robots.json, its source can
-be commanded, and exploration has been started (POST /api/explore).
+be commanded, and either exploration has been started or the robot has been sent
+somewhere by hand (POST /api/explore).
 """
 import math
 import threading
@@ -59,6 +64,7 @@ DEFAULTS = dict(
     rival_weight=1.0,        # a zone another robot is closer to costs that many times the difference
     sticky_m=6.0,            # a robot keeps its zone unless another is this much better
     goal_tolerance_m=1.0,
+    goto_tolerance_m=0.4,    # a robot sent to a point by hand stops this close to it
     patience_s=25.0,         # robot time without getting closer before a zone is given up
     radius_m=60.0,           # nothing is explored farther than this from the origin
     origin=None,             # centre of the area [x, y]; by default where the first robot started
@@ -347,6 +353,34 @@ def nearest_free(cost, start, reach):
     return int(ii[best]+i0), int(jj[best]+j0)
 
 
+def reachable_near(dist, grid, x, y, keep=None):
+    """The cell a robot can drive to (finite `dist`) that is closest to (x, y), or None.
+
+    keep: (x, y) of the cell chosen on the previous map. It stays the answer unless
+    another one is clearly closer: the map changes with every scan, and a goal that
+    hopped from one side of a wall to the other would leave the robot hesitating."""
+    ii, jj = np.nonzero(np.isfinite(dist))
+    if not len(ii):
+        return None
+    gap = np.hypot((jj+grid.x0+.5)*grid.cell-x, (ii+grid.y0+.5)*grid.cell-y)
+    best = int(np.argmin(gap))
+    if keep is not None:
+        i, j = grid.index(*keep)
+        if grid.inside(i, j) and np.isfinite(dist[i, j]) and math.hypot(keep[0]-x, keep[1]-y) < gap[best]+0.5:
+            return i, j
+    return int(ii[best]), int(jj[best])
+
+
+def route(grid, search, goal, pose):
+    """Way from the robot to the cell `goal`: ([[x, y, z], ...], length in metres)."""
+    path = [[pose[0], pose[1], pose[2]]]
+    for i, j in trace(search['parent'], search['cost'], goal):
+        x, y = grid.world(i, j)
+        z = float(grid.terrain[i, j]) if not np.isnan(grid.terrain[i, j]) else pose[2]
+        path.append([round(x, 2), round(y, 2), round(z, 2)])
+    return path, sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
+
+
 def assign(robots, zone_list, grid, config):
     """Greedy allocation: {robot index: (zone index, goal cell, travel cost in metres)}.
 
@@ -405,7 +439,9 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             blocked='Obstacle devant — contourne', giveway='Laisse passer un objet mobile',
             stuck='Coincé — recule', done='Plus rien à explorer ici', nolidar='LiDAR muet — arrêt',
             nopose='Position perdue — arrêt', arrived='Zone atteinte',
-            enclosed='Aucun passage — attend que la voie se dégage')
+            enclosed='Aucun passage — attend que la voie se dégage',
+            reached='Point atteint — attend un ordre', nearest='Au plus près du point demandé',
+            unreachable='Point inaccessible — attend un ordre')
 
 
 class Task:
@@ -422,7 +458,9 @@ class Task:
         self.arrived = 0          # planning cycles spent at a zone that does not open up
         self.idle = 0             # planning cycles in a row without any zone to go to
         self.best = None          # (closest approach to the goal in metres, robot time it was reached)
-        self.kind = 'explore'     # what the goal is: a zone to 'explore', or a square of the 'patrol'
+        self.kind = 'explore'     # what the goal is: a zone to 'explore', a square of the 'patrol',
+                                  # or the point it was told to 'goto'
+        self.manual = None        # the order given by hand, if any: one dict per order (Explorer.goto)
         self.command = (0.0, 0.0)
         self.driver_status = None
         self.turning = False
@@ -440,11 +478,13 @@ class Task:
             status = self.driver_status if self.status == 'moving' and self.driver_status else self.status
             text = TEXT[status]
             if status == 'moving' and self.remaining:
-                text = (f'Ronde · point à {self.remaining:.0f} m' if self.kind == 'patrol'
+                text = (f'Va au point · {self.remaining:.0f} m' if self.kind == 'goto'
+                        else f'Ronde · point à {self.remaining:.0f} m' if self.kind == 'patrol'
                         else f'Explore · zone à {self.remaining:.0f} m')
+            order = self.manual
             return dict(status=status, kind=self.kind, text=text, goal=self.goal, path=self.path,
                         remaining=round(self.remaining, 1), v=round(self.command[0], 2),
-                        w=round(self.command[1], 2))
+                        w=round(self.command[1], 2), manual=order['target'] if order else None)
 
 
 class Explorer:
@@ -469,6 +509,7 @@ class Explorer:
         self.generation = 0   # bumped by a reset: a plan computed before it is not published
         self.autostart = bool(self.config.get('autostart'))   # the demo sets off by itself
         self.lock = threading.Lock()
+        self.wake = threading.Event()   # an order by hand does not wait for the next planning cycle
         self.map_bytes, self.map_version = b'', 0
         self.summary = dict(available=bool(self.tasks), active=False, explored_m2=0, zones=[], robots={},
                             cell=0.25, map_version=0)
@@ -489,18 +530,59 @@ class Explorer:
 
     # --- Control ----------------------------------------------------------
     def start(self):
+        """Exploration for the whole fleet: the robots that had been sent somewhere by
+        hand come back to it."""
         if not self.tasks:
             return False
+        for task in self.tasks.values():
+            task.manual = None
         with self.lock:
             self.active = True
+        self.wake.set()
         return True
 
     def stop(self):
+        """Everything stops, the robots sent somewhere by hand too."""
         with self.lock:
             self.active = False
         for task in self.tasks.values():
+            task.manual = None
             task.set_plan('paused')
             task.silent = 15
+        return True
+
+    def goto(self, robot, x, y):
+        """Send one robot to the point (x, y) of the common frame, by hand, whether the
+        fleet is exploring or not. It goes to the cell it can reach that is closest to
+        that point (the point itself may lie in a wall, or in what is not mapped yet),
+        then stays there. False for a robot this program may not drive."""
+        task = self.tasks.get(robot)
+        if task is None or not (math.isfinite(x) and math.isfinite(y)):
+            return False
+        grid, pose, z = self.grid, task.worker.pose, None
+        if grid is not None:
+            i, j = grid.index(x, y)
+            if grid.inside(i, j) and not np.isnan(grid.terrain[i, j]):
+                z = float(grid.terrain[i, j])
+        if z is None:
+            z = pose[2] if pose else 0.0
+        # goal: the cell being driven to, as (x, y); best: (closest approach, robot time
+        # it was reached); held: why the robot now stays put, once it does.
+        task.manual = dict(point=(x, y), target=[round(x, 2), round(y, 2), round(z, 2)],
+                           goal=None, best=None, held=None)
+        self.wake.set()
+        return True
+
+    def release(self, robot):
+        """Take back an order given by hand: the robot explores again with the others,
+        or stops if the fleet is not exploring."""
+        task = self.tasks.get(robot)
+        if task is None:
+            return False
+        if task.manual is not None:
+            task.manual = None
+            task.arrived, task.best = 0, None
+            self.wake.set()
         return True
 
     def reset(self):
@@ -511,6 +593,7 @@ class Explorer:
         for worker in self.workers.values():
             worker.reset_map()
         for task in self.tasks.values():
+            task.manual = None       # the point had been picked on a map that is gone
             task.set_plan('waiting' if self.active else 'paused')
             task.arrived, task.best, task.history = 0, None, []
         with self.lock:
@@ -527,6 +610,7 @@ class Explorer:
         """Stop the robots for good: several zero commands, then silence."""
         self.active = False
         self.running = False
+        self.wake.set()
         # Only the robots this program was driving: one that somebody else commands
         # must not receive a single message from here.
         driven = [task for task in self.tasks.values() if task.silent > 0 or task.command != (0.0, 0.0)]
@@ -545,13 +629,14 @@ class Explorer:
     def plan_loop(self):
         while self.running:
             started = time.monotonic()
+            self.wake.clear()
             try:
                 self.plan()
             except Exception as error:   # a planning error must never leave a robot driving
                 print(f'exploration : {error!r}', flush=True)
                 for task in self.tasks.values():
                     task.set_plan('waiting')
-            time.sleep(max(0.05, self.config['period_s']-(time.monotonic()-started)))
+            self.wake.wait(max(0.05, self.config['period_s']-(time.monotonic()-started)))
 
     def plan(self):
         config, generation = self.config, self.generation
@@ -592,14 +677,16 @@ class Explorer:
         self.grid = grid
         if self.autostart and grid.zones:
             self.autostart = False        # once: after that the buttons decide
-            self.start()
+            with self.lock:               # as `start`, but an order given by hand meanwhile stands
+                self.active = bool(self.tasks)
         active = self.active
         tasks = [task for task in self.tasks.values()]
         poses = {r['id']: r['pose'] for r in robots}
         searches = []
         for task in tasks:
             pose = poses.get(task.id)
-            entry = dict(task=task, dist=None, parent=None, start=None, goal=task.goal[:2] if task.goal else None)
+            entry = dict(task=task, dist=None, parent=None, start=None, goal=task.goal[:2] if task.goal else None,
+                         order=task.manual)
             if pose:
                 cost = grid.cost
                 others = [poses[o.id] for o in tasks if o is not task and poses.get(o.id)]
@@ -621,16 +708,23 @@ class Explorer:
         if fields:
             grid.zones = [zone for zone in grid.zones
                           if any(np.isfinite(dist[zone['cells']]).any() for dist in fields)]
-        chosen = assign(searches, grid.zones, grid, config) if active else {}
-        rounds = self.rounds(searches, chosen, grid, poses, now) if active and config['patrol'] else {}
+        # The robots sent somewhere by hand take no part in the sharing of zones and rounds.
+        shared = [entry if entry['order'] is None else dict(entry, dist=None) for entry in searches]
+        chosen = assign(shared, grid.zones, grid, config) if active else {}
+        rounds = self.rounds(shared, chosen, grid, poses, now) if active and config['patrol'] else {}
         zone_owner = {}
         for r, entry in enumerate(searches):
-            task, pose = entry['task'], poses.get(entry['task'].id)
-            if not active:
+            task, pose, order = entry['task'], poses.get(entry['task'].id), entry['order']
+            if task.manual is not order:
+                continue          # told otherwise while this map was being built: the next plan is on its way
+            if not active and order is None:
                 task.set_plan('paused')
                 continue
             if entry['dist'] is None:
                 task.set_plan('waiting')
+                continue
+            if order is not None:
+                self.pursue(task, entry, order, grid, pose, now)
                 continue
             patrol = r not in chosen and r in rounds
             if r not in chosen and not patrol:
@@ -668,20 +762,42 @@ class Explorer:
                 task.arrived, task.best = 0, None
                 task.set_plan('arrived')
                 continue
-            cells = trace(entry['parent'], entry['cost'], goal)
-            path = [[pose[0], pose[1], pose[2]]]
-            for i, j in cells:
-                x, y = grid.world(i, j)
-                z = float(grid.terrain[i, j]) if not np.isnan(grid.terrain[i, j]) else pose[2]
-                path.append([round(x, 2), round(y, 2), round(z, 2)])
-            length = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
-            gz = path[-1][2]
+            path, length = route(grid, entry, goal, pose)
             task.kind = 'patrol' if patrol else 'explore'
-            task.set_plan('moving', (round(gx, 2), round(gy, 2), gz), path, length)
+            task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
             if not patrol:
                 zone_owner[zone] = task.id
         if generation == self.generation:
             self.publish(grid, zone_owner, active)
+
+    def pursue(self, task, search, order, grid, pose, now):
+        """Plan of a robot sent to a point by hand (`goto`): the way to the cell it can
+        reach that is closest to that point. Once there, or when it has stopped
+        getting closer, it stays where it is until it is told otherwise."""
+        config, (x, y) = self.config, order['point']
+        if order['held']:
+            task.set_plan(order['held'])
+            return
+        goal = reachable_near(search['dist'], grid, x, y, order['goal'])
+        gx, gy = grid.world(*goal)
+        travel = float(search['dist'][goal])*grid.cell
+        latest = task.worker.source.latest_pose()
+        clock = latest[4] if latest else now     # the robot's own clock, as for the zones
+        if order['goal'] != (gx, gy) or order['best'] is None or clock < order['best'][1]:
+            order['goal'], order['best'] = (gx, gy), (travel, clock)   # another cell to aim at: patience starts again
+        elif travel < order['best'][0]-0.5:
+            order['best'] = (travel, clock)
+        if math.hypot(gx-pose[0], gy-pose[1]) < config['goto_tolerance_m']+0.15:
+            # As close as the map allows: on the point, or beside what stands on it.
+            order['held'] = 'reached' if math.hypot(gx-x, gy-y) < config['goto_tolerance_m']+grid.cell else 'nearest'
+        elif clock-order['best'][1] > config['patience_s']:
+            order['held'] = 'unreachable'
+        if order['held']:
+            task.set_plan(order['held'])
+            return
+        path, length = route(grid, search, goal, pose)
+        task.kind = 'goto'
+        task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
 
     def rounds(self, searches, chosen, grid, poses, now):
         """Rounds: a robot left without a zone goes where nobody has looked for longest.
@@ -787,6 +903,9 @@ class Explorer:
             summary = dict(self.summary)
         summary['robots'] = {task.id: task.public() for task in self.tasks.values()}
         summary['active'] = self.active
+        # Something of ours may be moving: the fleet explores, or a robot is on its way to a point.
+        orders = [task.manual for task in self.tasks.values()]
+        summary['driving'] = self.active or any(order and not order['held'] for order in orders)
         return summary
 
     def binary(self):
@@ -828,8 +947,9 @@ class Explorer:
     def drive(self, task, dt):
         config, worker, source = self.config, task.worker, task.worker.source
         with task.lock:
-            status, path = task.status, task.path
-        if not self.active or status != 'moving' or len(path) < 2:
+            status, path, kind = task.status, task.path, task.kind
+        # Driven when the fleet explores, or when this robot has been sent somewhere by hand.
+        if not (self.active or task.manual) or status != 'moving' or len(path) < 2:
             return self.halt(task)
         pose = source.latest_pose()            # (x, y, z, yaw, sim stamp, wall age)
         if pose is None or pose[5] > 2.0:
@@ -868,7 +988,8 @@ class Explorer:
                 target = points[k]
                 break
         remaining = math.hypot(points[-1][0]-x, points[-1][1]-y)
-        if remaining < config['goal_tolerance_m']*0.6:
+        # A zone only has to be looked at; a point given by hand is where the robot must stand.
+        if remaining < (config['goto_tolerance_m'] if kind == 'goto' else config['goal_tolerance_m']*0.6):
             return self.halt(task)
         heading = math.atan2(target[1]-y, target[0]-x)
         error = (heading-yaw+math.pi) % (2*math.pi)-math.pi

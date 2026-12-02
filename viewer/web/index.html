@@ -10,7 +10,7 @@
 </head>
 <body>
 <canvas id="cloud" aria-hidden="true"></canvas>
-<canvas id="map" tabindex="0" aria-label="Carte LiDAR commune. Glisser pour tourner, molette pour zoomer."></canvas>
+<canvas id="map" tabindex="0" aria-label="Carte LiDAR commune. Glisser pour tourner, molette pour zoomer. Cliquer sur un robot puis sur un point pour l’y envoyer."></canvas>
 
 <header>
   <button id="title" aria-expanded="false" aria-controls="robots" title="Afficher ou masquer les robots">
@@ -27,7 +27,19 @@
 <aside id="contacts" aria-label="Contacts autour du poste" hidden></aside>
 <p id="alert" role="alert" hidden></p>
 
+<aside id="semantic-panel" aria-label="Masques sémantiques des caméras" hidden>
+  <div id="semantic-masks"></div>
+  <div id="semantic-legend" aria-label="Classes du masque"></div>
+</aside>
 <p id="empty" role="status">En attente d’un robot</p>
+
+<div id="order" role="status" hidden>
+  <i></i><span id="order-text"></span>
+  <button id="order-release" hidden>Annuler l’ordre</button>
+  <button id="order-close" title="Désélectionner ce robot" aria-label="Désélectionner ce robot">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+  </button>
+</div>
 
 <div class="bar" role="toolbar" aria-label="Affichage">
   <div class="group" id="scenes" role="group" aria-label="Scène" hidden></div>
@@ -41,6 +53,7 @@
     <button data-mode="elevation">Élévation</button>
     <button data-mode="explore" hidden>Exploration</button>
     <button data-mode="rgb" hidden title="La carte aux couleurs des caméras">RGB</button>
+    <button data-mode="semantic" aria-pressed="false">Visualisation sémantique</button>
     <button data-mode="robot">Robots</button>
   </div>
   <div class="group" id="legend" role="group" aria-label="Classes affichées">
