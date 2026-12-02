@@ -1,0 +1,870 @@
+"""Exploration: shared traversability map, frontiers, one task per robot, driving.
+
+Every `period_s` the explorer rebuilds one 2D map from the elevation columns of
+all the aligned robots (native.cpp), in the common frame:
+
+- a cell is *explored* once its ground has been observed (or a robot drove over
+  it); small gaps between LiDAR rings are filled; the blind disc under a robot
+  is assumed free;
+- it is an *obstacle* when scans keep finding returns in the height band of a
+  robot body, *steep* when the smoothed terrain exceeds `max_slope_deg`;
+- obstacles are inflated by the robot radius; the rest is *free*, with a cost
+  that grows near obstacles and on slopes;
+- a *frontier* is a free cell next to a large unknown area. Frontiers are cut
+  into zones of a few metres: the tasks.
+
+Each robot gets the zone that is cheapest to reach for what it reveals; a zone
+taken by one robot repels the others, so that they spread out. The path comes
+from a Dijkstra search over the cost map (native), and a pure-pursuit loop turns
+it into velocity commands. A robot stops when its position or its LiDAR goes
+silent, when something stands just ahead, or when a moving object comes close.
+
+Nothing moves unless a robot has `"explore": true` in robots.json, its source can
+be commanded, and exploration has been started (POST /api/explore).
+"""
+import math
+import threading
+import time
+import numpy as np
+import project  # noqa: F401 — vendor/ on the path, for SciPy
+from scipy import ndimage
+from exploration.deadman import Deadman
+from perception import consistency
+from perception.native_backend import dijkstra
+
+UNKNOWN, FREE, MARGIN, OBSTACLE, STEEP, FRONTIER = 0, 1, 2, 3, 4, 5
+
+DEFAULTS = dict(
+    period_s=1.0,            # map and task refresh (wall clock)
+    robot_radius_m=0.6,      # circle around the robot body
+    safety_m=0.15,           # obstacles are inflated by the radius plus this
+    margin_m=1.0,            # farther than that, being close to an obstacle still costs
+    max_slope_deg=22.0,
+    obstacle_score=3,        # evidence (0..8) from which a column is an obstacle
+    min_weight=2,            # ground observations for a cell to count as explored
+    gap_fill_m=0.6,          # unknown gaps up to twice this wide are bridged
+    blind_radius_m=2.6,      # the LiDAR does not see the ground this close to the robot
+    pocket_min_m2=3.0,       # smaller unknown pockets are not worth a visit
+    inspect_radius_m=3.0,    # what is still unknown this close to where a robot has been cannot be seen
+    recheck_s=20.0,          # the robots' maps are compared with each other this often
+    zone_m=4.0,              # frontiers are cut into zones of about this size
+    zone_min_cells=4,
+    gain_radius_m=3.0,       # unknown area counted around a zone
+    gain_weight=0.35,        # metres of travel one m² of unknown area is worth
+    separation_m=6.0,        # two robots' zones repel each other within this distance
+    rival_weight=1.0,        # a zone another robot is closer to costs that many times the difference
+    sticky_m=6.0,            # a robot keeps its zone unless another is this much better
+    goal_tolerance_m=1.0,
+    patience_s=25.0,         # robot time without getting closer before a zone is given up
+    radius_m=60.0,           # nothing is explored farther than this from the start
+    speed_mps=0.8,
+    turn_rps=0.8,
+    lookahead_m=1.2,
+)
+
+
+def disc(radius_cells):
+    r = int(math.ceil(radius_cells))
+    y, x = np.ogrid[-r:r+1, -r:r+1]
+    return x*x+y*y <= radius_cells*radius_cells
+
+
+class Grid:
+    """Dense arrays over the bounding box of the known columns; row = y, column = x."""
+
+    def __init__(self, cell, x0, y0, shape):
+        self.cell, self.x0, self.y0, self.shape = cell, x0, y0, shape
+
+    def index(self, x, y):
+        return int(math.floor(y/self.cell))-self.y0, int(math.floor(x/self.cell))-self.x0
+
+    def inside(self, i, j):
+        return 0 <= i < self.shape[0] and 0 <= j < self.shape[1]
+
+    def world(self, i, j):
+        return (j+self.x0+.5)*self.cell, (i+self.y0+.5)*self.cell
+
+    def stamp(self, mask, x, y, radius, value=True):
+        """Set a disc of `radius` metres around (x, y)."""
+        i, j = self.index(x, y)
+        r = int(math.ceil(radius/self.cell))
+        i0, i1, j0, j1 = max(i-r, 0), min(i+r+1, self.shape[0]), max(j-r, 0), min(j+r+1, self.shape[1])
+        if i0 >= i1 or j0 >= j1:
+            return
+        yy, xx = np.ogrid[i0-i:i1-i, j0-j:j1-j]
+        mask[i0:i1, j0:j1][xx*xx+yy*yy <= (radius/self.cell)**2] = value
+
+
+OFFSET = 1 << 20
+
+
+def pack(ix, iy):
+    """Cells as sortable integers, for the masks that outlive one map."""
+    return (np.asarray(ix, dtype=np.int64)+OFFSET)*(2*OFFSET)+np.asarray(iy, dtype=np.int64)+OFFSET
+
+
+def remembered(keys, grid):
+    """Boolean raster of remembered cells over `grid`."""
+    mask = np.zeros(grid.shape, dtype=bool)
+    if keys is not None and len(keys):
+        j, i = keys//(2*OFFSET)-OFFSET-grid.x0, keys % (2*OFFSET)-OFFSET-grid.y0
+        ok = (i >= 0) & (i < grid.shape[0]) & (j >= 0) & (j < grid.shape[1])
+        mask[i[ok], j[ok]] = True
+    return mask
+
+
+def remember(keys, mask, grid):
+    ii, jj = np.nonzero(mask)
+    new = pack(jj+grid.x0, ii+grid.y0)
+    return new if keys is None else np.union1d(keys, new)
+
+
+def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=()):
+    """Traversability map from the robots' elevation columns.
+
+    columns: list of N×7 arrays (x index, y index, ground, weight, obstacle, top,
+    time of the last look). Where several robots know a column, the obstacle
+    evidence of the one that looked last is kept: what a robot saw a minute ago
+    does not stand against what another sees now.
+    robots: [{'pose': (x, y, z, yaw) or None, 'trail': [[x, y, z], ...]}].
+    blocked: extra (x, y, radius) discs to avoid (bumps).
+    memory: dict kept by the caller between two maps ('seen', 'inspected'): a cell
+    once known never becomes a frontier again, whatever happens to its evidence.
+    given_up: (x, y) of zones that did not open up; their surroundings count as inspected.
+    Returns a Grid with cls, ground, cost, slope, zones… or None without data."""
+    columns = [c for c in columns if len(c)]
+    if not columns:
+        return None
+    pad = int(math.ceil((config['blind_radius_m']+2)/cell))
+    low = np.min([c[:, :2].min(axis=0) for c in columns], axis=0)
+    high = np.max([c[:, :2].max(axis=0) for c in columns], axis=0)
+    for robot in robots:
+        if robot['pose']:
+            point = np.floor(np.array(robot['pose'][:2])/cell)
+            low, high = np.minimum(low, point), np.maximum(high, point)
+    x0, y0 = int(low[0])-pad, int(low[1])-pad
+    shape = (int(high[1])-y0+pad+1, int(high[0])-x0+pad+1)
+    grid = Grid(cell, x0, y0, shape)
+
+    weight = np.zeros(shape, dtype=np.float32)
+    total = np.zeros(shape, dtype=np.float32)
+    score = np.zeros(shape, dtype=np.float32)
+    latest = np.full(shape, -np.inf, dtype=np.float32)
+    for rows in columns:
+        i, j = rows[:, 1].astype(np.int64)-y0, rows[:, 0].astype(np.int64)-x0
+        seen = ~np.isnan(rows[:, 2]) & (rows[:, 3] > 0)
+        weight[i[seen], j[seen]] += rows[seen, 3]
+        total[i[seen], j[seen]] += rows[seen, 3]*rows[seen, 2]
+        stamps = rows[:, 6] if rows.shape[1] > 6 else np.zeros(len(rows), dtype=np.float32)
+        newer = stamps >= latest[i, j]
+        score[i[newer], j[newer]] = rows[newer, 4]
+        latest[i[newer], j[newer]] = stamps[newer]
+    grid.score, grid.latest = score, latest
+    observed = weight > 0
+    ground = np.full(shape, np.nan, dtype=np.float32)
+    ground[observed] = total[observed]/weight[observed]
+    obstacle = score >= config['obstacle_score']
+
+    # Where a robot drove is free ground; a robot is not an obstacle to the map.
+    driven = np.zeros(shape, dtype=bool)
+    for robot in robots:
+        for x, y, *_ in robot.get('trail') or ():
+            i, j = grid.index(x, y)
+            if grid.inside(i, j):
+                driven[i, j] = True
+    radius_cells = config['robot_radius_m']/cell
+    driven = ndimage.binary_dilation(driven, structure=disc(radius_cells))
+    assumed = np.zeros(shape, dtype=bool)
+    for robot in robots:
+        if robot['pose']:
+            grid.stamp(driven, *robot['pose'][:2], config['robot_radius_m']+0.35)
+            grid.stamp(assumed, *robot['pose'][:2], config['blind_radius_m'])
+    obstacle &= ~driven
+    explored = (weight >= config['min_weight']) | driven
+    explored |= assumed & ~obstacle
+    gap = disc(config['gap_fill_m']/cell)
+    filled = ndimage.binary_closing(explored | obstacle, structure=gap) & ~obstacle
+    known = explored | filled
+
+    # Terrain everywhere it is needed: observed, else interpolated from around.
+    valid = observed.astype(np.float32)
+    values = np.where(observed, ground, 0).astype(np.float32)
+    terrain = ground.copy()
+    for size in (5, 2*int(math.ceil(config['blind_radius_m']/cell))+3):
+        support = ndimage.uniform_filter(valid, size=size, mode='constant')
+        mean = ndimage.uniform_filter(values, size=size, mode='constant')/np.maximum(support, 1e-6)
+        fill = np.isnan(terrain) & (support > 1e-4)
+        terrain[fill] = mean[fill]
+        if size == 5:
+            smooth = np.where(support > 1e-4, mean, np.nan)
+    smooth = np.where(np.isnan(smooth), terrain, smooth)
+    smooth = np.where(np.isnan(smooth), 0, smooth)
+    # Slope over a robot length (±2 cells), on the smoothed surface.
+    gx = (np.roll(smooth, -2, axis=1)-np.roll(smooth, 2, axis=1))/(4*cell)
+    gy = (np.roll(smooth, -2, axis=0)-np.roll(smooth, 2, axis=0))/(4*cell)
+    supported = ndimage.uniform_filter(valid, size=5, mode='constant') > 0.3   # enough ground around
+    slope = np.degrees(np.arctan(np.hypot(gx, gy)))
+    slope[~supported] = 0
+    steep = known & ~obstacle & ~driven & (slope > config['max_slope_deg'])
+
+    lethal = obstacle | steep
+    for x, y, radius in blocked:
+        grid.stamp(lethal, x, y, radius)
+    clearance = ndimage.distance_transform_edt(~lethal)*cell if lethal.any() else np.full(shape, 1e3)
+    passable = known & ~lethal
+    keep_out = config['robot_radius_m']+config['safety_m']
+    free = passable & (clearance >= keep_out)
+    near = np.clip(1-(clearance-keep_out)/config['margin_m'], 0, 1)
+    cost = (1+8*near**2+2*np.clip(slope/config['max_slope_deg'], 0, 1)**2).astype(np.float32)
+    cost[~free] = 0
+
+    # What has been known once stays known: an obstacle whose evidence fades (foliage
+    # is seen through one scan out of two) must not turn back into unexplored ground.
+    memory = {} if memory is None else memory
+    seen = remembered(memory.get('seen'), grid) | known | obstacle
+    memory['seen'] = remember(memory.get('seen'), known | obstacle, grid)
+    # Unknown cells close to where a robot has been were in full view of its LiDAR:
+    # if they are still unknown (under a canopy, behind a trunk), going back will
+    # not reveal them. Without this the robots circle around every tree.
+    visited = np.zeros(shape, dtype=bool)
+    for robot in robots:
+        for x, y, *_ in list(robot.get('trail') or ())+([robot['pose']] if robot['pose'] else []):
+            i, j = grid.index(x, y)
+            if grid.inside(i, j):
+                visited[i, j] = True
+    inspected = (ndimage.distance_transform_edt(~visited)*cell <= config['inspect_radius_m']
+                 if visited.any() else visited)
+    for x, y in given_up:
+        grid.stamp(inspected, x, y, config['inspect_radius_m']+0.5)
+    memory['inspected'] = remember(memory.get('inspected'), inspected, grid)
+    inspected |= remembered(memory['inspected'], grid)
+
+    # Frontier: free cells touching an unknown area large enough to matter.
+    unknown = ~seen & ~inspected
+    labels, count = ndimage.label(unknown)
+    sizes = np.bincount(labels.ravel(), minlength=count+1)
+    large = sizes*cell*cell >= config['pocket_min_m2']
+    large[0] = False
+    worth = large[labels]
+    frontier = free & ndimage.binary_dilation(worth, structure=np.ones((3, 3), dtype=bool))
+    if origin is not None:
+        ii, jj = np.nonzero(frontier)
+        xs, ys = (jj+x0+.5)*cell, (ii+y0+.5)*cell
+        far = np.hypot(xs-origin[0], ys-origin[1]) > config['radius_m']
+        frontier[ii[far], jj[far]] = False
+
+    cls = np.zeros(shape, dtype=np.uint8)
+    cls[passable] = MARGIN
+    cls[free] = FREE
+    cls[steep] = STEEP
+    cls[obstacle] = OBSTACLE
+    cls[frontier] = FRONTIER
+
+    grid.cls, grid.terrain, grid.cost, grid.slope, grid.free = cls, terrain, cost, slope, free
+    grid.frontier, grid.unknown = frontier, worth
+    grid.explored_m2 = float(seen.sum()*cell*cell)
+    grid.zones = zones(grid, config)
+    return grid
+
+
+def zones(grid, config):
+    """Frontier cells grouped into connected pieces of about `zone_m`: the tasks."""
+    cell = grid.cell
+    labels, count = ndimage.label(grid.frontier, structure=np.ones((3, 3), dtype=int))
+    if not count:
+        return []
+    ii, jj = np.nonzero(grid.frontier)
+    block = max(1, int(round(config['zone_m']/cell)))
+    keys = np.column_stack((labels[ii, jj], (ii+grid.y0)//block, (jj+grid.x0)//block))
+    _, inverse = np.unique(keys, axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    window = 2*int(round(config['gain_radius_m']/cell))+1
+    gain = ndimage.uniform_filter(grid.unknown.astype(np.float32), size=window, mode='constant')*window*window*cell*cell
+    result = []
+    for zone in range(inverse.max()+1):
+        members = np.flatnonzero(inverse == zone)
+        if len(members) < config['zone_min_cells']:
+            continue
+        zi, zj = ii[members], jj[members]
+        ci, cj = zi.mean(), zj.mean()
+        middle = int(np.argmin((zi-ci)**2+(zj-cj)**2))
+        result.append(dict(cells=(zi, zj), centre=(int(zi[middle]), int(zj[middle])),
+                           gain=float(gain[zi[middle], zj[middle]])))
+    return result
+
+
+def line_free(cost, a, b):
+    """True when the straight line between two cells only crosses passable cells."""
+    steps = int(max(abs(b[0]-a[0]), abs(b[1]-a[1]))*2)+1
+    ii = np.round(np.linspace(a[0], b[0], steps+1)).astype(int)
+    jj = np.round(np.linspace(a[1], b[1], steps+1)).astype(int)
+    return bool((cost[ii, jj] > 0).all())
+
+
+def trace(parent, cost, goal):
+    """Cells from the search start to `goal`, with the needless corners removed."""
+    width = cost.shape[1]
+    cells, index = [], goal[0]*width+goal[1]
+    while index >= 0:
+        cells.append((index//width, index % width))
+        index = int(parent.flat[index])
+        if len(cells) > cost.size:
+            return []
+    cells.reverse()
+    path, anchor = [cells[0]], 0
+    while anchor < len(cells)-1:
+        reach = anchor+1
+        # Farthest cell in sight, looking at most ~12 cells ahead to keep turns gentle.
+        for candidate in range(min(len(cells)-1, anchor+12), anchor+1, -1):
+            if line_free(cost, cells[anchor], cells[candidate]):
+                reach = candidate
+                break
+        path.append(cells[reach])
+        anchor = reach
+    return path
+
+
+def nearest_free(cost, start, reach):
+    """Closest passable cell within `reach` cells of `start` (itself if passable)."""
+    if cost[start] > 0:
+        return start
+    i0, i1 = max(start[0]-reach, 0), min(start[0]+reach+1, cost.shape[0])
+    j0, j1 = max(start[1]-reach, 0), min(start[1]+reach+1, cost.shape[1])
+    ii, jj = np.nonzero(cost[i0:i1, j0:j1] > 0)
+    if not len(ii):
+        return None
+    best = int(np.argmin((ii+i0-start[0])**2+(jj+j0-start[1])**2))
+    return int(ii[best]+i0), int(jj[best]+j0)
+
+
+def assign(robots, zone_list, grid, config):
+    """Greedy allocation: {robot index: (zone index, goal cell, travel cost in metres)}.
+
+    robots: [{'dist': distance field or None, 'goal': previous goal (x, y) or None}]."""
+    cell = grid.cell
+    reachable = {}
+    for r, robot in enumerate(robots):
+        if robot['dist'] is None:
+            continue
+        for z, zone in enumerate(zone_list):
+            zi, zj = zone['cells']
+            reach = robot['dist'][zi, zj]
+            ok = np.isfinite(reach)
+            if not ok.any():
+                continue
+            # The reachable cell closest to the middle of the zone…
+            ci, cj = zone['centre']
+            pick = np.flatnonzero(ok)[int(np.argmin((zi[ok]-ci)**2+(zj[ok]-cj)**2))]
+            # …unless the robot is already heading for this zone: it keeps aiming at
+            # the same spot. Zones change shape with every scan; a goal that moved
+            # each time would leave the robot turning on the spot.
+            kept = False
+            if robot.get('goal'):
+                pi, pj = grid.index(*robot['goal'])
+                gap = (zi[ok]-pi)**2+(zj[ok]-pj)**2
+                if gap.min()*cell*cell < 1.5**2:
+                    pick, kept = np.flatnonzero(ok)[int(np.argmin(gap))], True
+            reachable[(r, z)] = ((int(zi[pick]), int(zj[pick])), float(reach[pick])*cell, kept)
+    options = {}
+    for (r, z), (goal, travel, kept) in reachable.items():
+        zone = zone_list[z]
+        value = travel-config['gain_weight']*min(zone['gain'], math.pi*config['gain_radius_m']**2)
+        # Leave a zone to the robot that is closer to it: the robots share the ground
+        # instead of following each other.
+        rivals = [other[1] for (o, oz), other in reachable.items() if oz == z and o != r]
+        if rivals:
+            value += config['rival_weight']*max(0.0, travel-min(rivals))
+        if kept:
+            value -= config['sticky_m']
+        options[(r, z)] = [value, goal, travel]
+    chosen = {}
+    while options:
+        (r, z), (value, goal, travel) = min(options.items(), key=lambda item: item[1][0])
+        chosen[r] = (z, goal, travel)
+        gx, gy = grid.world(*goal)
+        for key in list(options):
+            if key[0] == r or key[1] == z:
+                del options[key]
+                continue
+            ox, oy = grid.world(*options[key][1])
+            options[key][0] += 3*max(0.0, config['separation_m']-math.hypot(ox-gx, oy-gy))
+    return chosen
+
+
+TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', moving='Explore',
+            blocked='Obstacle devant — contourne', giveway='Laisse passer un objet mobile',
+            stuck='Coincé — recule', done='Plus rien à explorer ici', nolidar='LiDAR muet — arrêt',
+            nopose='Position perdue — arrêt', arrived='Zone atteinte',
+            enclosed='Aucun passage — attend que la voie se dégage')
+
+
+class Task:
+    """One robot's exploration state, shared between the planner and its driver."""
+
+    def __init__(self, worker, config):
+        self.worker, self.config = worker, config
+        self.id = worker.config['id']
+        self.lock = threading.Lock()
+        self.status = 'paused'
+        self.goal = None          # (x, y, z)
+        self.path = []            # [[x, y, z], ...] from the robot to the goal
+        self.remaining = 0.0
+        self.arrived = 0          # planning cycles spent at a zone that does not open up
+        self.idle = 0             # planning cycles in a row without any zone to go to
+        self.best = None          # (closest approach to the goal in metres, robot time it was reached)
+        self.command = (0.0, 0.0)
+        self.driver_status = None
+        self.turning = False
+        self.history = []         # (sim stamp, x, y) for stuck detection
+        self.reverse_until = 0.0
+        self.blocked_since = None  # sim stamp since which something stands just ahead
+        self.silent = 0           # zero commands still to send after a stop
+
+    def set_plan(self, status, goal=None, path=(), remaining=0.0):
+        with self.lock:
+            self.status, self.goal, self.path, self.remaining = status, goal, list(path), remaining
+
+    def public(self):
+        with self.lock:
+            status = self.driver_status if self.status == 'moving' and self.driver_status else self.status
+            text = TEXT[status]
+            if status == 'moving' and self.remaining:
+                text = f'Explore · zone à {self.remaining:.0f} m'
+            return dict(status=status, text=text, goal=self.goal, path=self.path,
+                        remaining=round(self.remaining, 1), v=round(self.command[0], 2),
+                        w=round(self.command[1], 2))
+
+
+class Explorer:
+    def __init__(self, workers, config=None):
+        self.config = {**DEFAULTS, **(config or {})}
+        self.workers = workers
+        self.tasks = {}
+        for worker in workers.values():
+            source = getattr(worker, 'source', None)
+            if worker.config.get('explore') and worker.config.get('aligned') and getattr(source, 'can_command', False):
+                self.tasks[worker.config['id']] = Task(worker, self.config)
+        self.active = False
+        self.origin = None
+        self.blocked = []     # (x, y, radius, expiry wall time or None)
+        self.given_up = []    # (x, y) of zones that did not open up once reached
+        self.memory = {}      # cells seen / inspected so far, kept from one map to the next
+        self.epochs = None    # the robots' map generations: a rebuilt map voids the memory
+        self.checked_at = 0.0
+        self.offsets = {}     # robot id -> offset seen at the last comparison, awaiting confirmation
+        self.report = []      # last comparison of the maps, for the viewer
+        self.generation = 0   # bumped by a reset: a plan computed before it is not published
+        self.autostart = bool(self.config.get('autostart'))   # the demo sets off by itself
+        self.lock = threading.Lock()
+        self.map_bytes, self.map_version = b'', 0
+        self.summary = dict(available=bool(self.tasks), active=False, explored_m2=0, zones=[], robots={},
+                            cell=0.25, map_version=0)
+        self.grid = None
+        # Robots commanded over Zenoh keep their last command: a separate process
+        # stops them if this one dies.
+        targets = {}
+        for task in self.tasks.values():
+            key = getattr(task.worker.source, 'command_key', None)
+            if key:
+                targets.setdefault(task.worker.config['endpoint'], []).append(key)
+        self.deadman = Deadman(targets)
+        self.running = True
+        self.threads = [threading.Thread(target=self.plan_loop, daemon=True),
+                        threading.Thread(target=self.drive_loop, daemon=True)]
+        for thread in self.threads:
+            thread.start()
+
+    # --- Control ----------------------------------------------------------
+    def start(self):
+        if not self.tasks:
+            return False
+        with self.lock:
+            self.active = True
+        return True
+
+    def stop(self):
+        with self.lock:
+            self.active = False
+        for task in self.tasks.values():
+            task.set_plan('paused')
+            task.silent = 15
+        return True
+
+    def reset(self):
+        """Wipe the maps of every robot and all that was remembered about them. An
+        exploration under way carries on, from nothing: the robots stop until the
+        first scans have drawn a new map."""
+        print('cartes réinitialisées à la demande', flush=True)
+        for worker in self.workers.values():
+            worker.reset_map()
+        for task in self.tasks.values():
+            task.set_plan('waiting' if self.active else 'paused')
+            task.arrived, task.best, task.history = 0, None, []
+        with self.lock:
+            self.generation += 1
+            self.memory, self.given_up, self.blocked, self.offsets, self.report = {}, [], [], {}, []
+            self.origin, self.grid, self.epochs = None, None, None
+            self.map_bytes = b''
+            self.map_version += 1
+            self.summary = dict(self.summary, explored_m2=0, zones=[], given_up=[], check=[],
+                                map_version=self.map_version)
+        return True
+
+    def close(self):
+        """Stop the robots for good: several zero commands, then silence."""
+        self.active = False
+        self.running = False
+        # Only the robots this program was driving: one that somebody else commands
+        # must not receive a single message from here.
+        driven = [task for task in self.tasks.values() if task.silent > 0 or task.command != (0.0, 0.0)]
+        for _ in range(5 if driven else 0):
+            for task in driven:
+                try:
+                    task.worker.source.command(0.0, 0.0)
+                except Exception:
+                    pass
+            time.sleep(0.05)
+        self.deadman.close()
+        for thread in self.threads:        # nothing of this explorer runs once it is closed
+            thread.join(timeout=5)
+
+    # --- Planning ---------------------------------------------------------
+    def plan_loop(self):
+        while self.running:
+            started = time.monotonic()
+            try:
+                self.plan()
+            except Exception as error:   # a planning error must never leave a robot driving
+                print(f'exploration : {error!r}', flush=True)
+                for task in self.tasks.values():
+                    task.set_plan('waiting')
+            time.sleep(max(0.05, self.config['period_s']-(time.monotonic()-started)))
+
+    def plan(self):
+        config, generation = self.config, self.generation
+        aligned = [w for w in self.workers.values() if w.config.get('aligned')]
+        columns, robots, cell = [], [], 0.25
+        for worker in aligned:
+            with worker.cache_lock:
+                columns.append(worker.cache.columns())
+                cell = worker.cache.elevation_cell
+            with worker.state_lock:
+                robots.append(dict(id=worker.config['id'], pose=worker.pose, trail=list(worker.trail)))
+        now = time.monotonic()
+        self.blocked = [b for b in self.blocked if b[3] is None or b[3] > now]
+        if self.origin is None:
+            first = next((r['pose'] for r in robots if r['id'] in self.tasks and r['pose']), None)
+            self.origin = first[:2] if first else None
+        epochs = tuple(worker.epoch for worker in aligned)
+        if epochs != self.epochs:
+            # A map was rebuilt from scratch: what was remembered about it is void.
+            self.epochs, self.memory, self.given_up, self.offsets = epochs, {}, [], {}
+        if now-self.checked_at > config['recheck_s']:
+            self.checked_at = now
+            if self.recheck(aligned, columns, robots, cell):
+                return            # a map has just been moved: plan on the next cycle, with fresh columns
+        grid = build_map(columns, cell, robots, config, self.origin, [b[:3] for b in self.blocked],
+                         self.memory, self.given_up)
+        if grid is None:
+            return
+        # A robot that still holds obstacle evidence where another has since seen
+        # clear ground drops it: its map then shows what stood there as a trace.
+        for worker, rows in zip(aligned, columns):
+            if len(rows) and rows.shape[1] > 6 and len(aligned) > 1:
+                i, j = rows[:, 1].astype(np.int64)-grid.y0, rows[:, 0].astype(np.int64)-grid.x0
+                stale = (rows[:, 4] > 0) & (grid.score[i, j] == 0) & (grid.latest[i, j] > rows[:, 6]+1.0)
+                if stale.any():
+                    with worker.cache_lock:
+                        worker.cache.clear_columns(rows[stale, :2].astype(np.int32), float(grid.latest[i, j][stale].max()))
+        self.grid = grid
+        if self.autostart and grid.zones:
+            self.autostart = False        # once: after that the buttons decide
+            self.start()
+        active = self.active
+        tasks = [task for task in self.tasks.values()]
+        poses = {r['id']: r['pose'] for r in robots}
+        searches = []
+        for task in tasks:
+            pose = poses.get(task.id)
+            entry = dict(task=task, dist=None, parent=None, start=None, goal=task.goal[:2] if task.goal else None)
+            if pose:
+                cost = grid.cost
+                others = [poses[o.id] for o in tasks if o is not task and poses.get(o.id)]
+                if others:
+                    cost = cost.copy()
+                    keep = np.ones(cost.shape, dtype=bool)
+                    for other in others:   # the other robots are in the way where they stand
+                        grid.stamp(keep, other[0], other[1], 2*config['robot_radius_m'], False)
+                    cost[~keep] = 0
+                index = grid.index(pose[0], pose[1])
+                start = nearest_free(cost, index, int(1.5/cell)) if grid.inside(*index) else None
+                if start is not None:
+                    entry['dist'], entry['parent'] = dijkstra(cost, start)
+                    entry['start'], entry['cost'] = start, cost
+            searches.append(entry)
+
+        # Only the zones a robot can drive to are tasks; islands seen from afar are not.
+        fields = [entry['dist'] for entry in searches if entry['dist'] is not None]
+        if fields:
+            grid.zones = [zone for zone in grid.zones
+                          if any(np.isfinite(dist[zone['cells']]).any() for dist in fields)]
+        chosen = assign(searches, grid.zones, grid, config) if active else {}
+        zone_owner = {}
+        for r, entry in enumerate(searches):
+            task, pose = entry['task'], poses.get(entry['task'].id)
+            if not active:
+                task.set_plan('paused')
+                continue
+            if entry['dist'] is None:
+                task.set_plan('waiting')
+                continue
+            if r not in chosen:
+                # Zones remain but none can be reached: the robot is hemmed in for now.
+                if grid.zones and int(np.isfinite(entry['dist']).sum())*cell*cell < 30:
+                    task.set_plan('enclosed')
+                    continue
+                # A map that has only just started has no frontier yet: wait before concluding.
+                task.idle += 1
+                task.set_plan('done' if task.idle >= 4 else 'waiting')
+                task.arrived = 0
+                continue
+            task.idle = 0
+            zone, goal, travel = chosen[r]
+            gx, gy = grid.world(*goal)
+            # The robot's own clock: a simulator may run much slower than the wall clock.
+            latest = task.worker.source.latest_pose()
+            clock = latest[4] if latest else now
+            same = task.goal and math.hypot(gx-task.goal[0], gy-task.goal[1]) < 2.0
+            distance = math.hypot(gx-pose[0], gy-pose[1])
+            if not same or task.best is None or clock < task.best[1]:   # new zone, or the clock restarted
+                task.arrived, task.best = 0, (travel, clock)
+            else:
+                if travel < task.best[0]-0.5:
+                    task.best = (travel, clock)
+                if distance < config['goal_tolerance_m']+0.3:
+                    task.arrived += 1
+            # A zone that does not open up once reached, or cannot be approached:
+            # give it up so that the robot does not come back to it for ever.
+            if task.arrived >= 5 or clock-task.best[1] > config['patience_s']:
+                self.given_up.append((gx, gy))
+                task.arrived, task.best = 0, None
+                task.set_plan('arrived')
+                continue
+            cells = trace(entry['parent'], entry['cost'], goal)
+            path = [[pose[0], pose[1], pose[2]]]
+            for i, j in cells:
+                x, y = grid.world(i, j)
+                z = float(grid.terrain[i, j]) if not np.isnan(grid.terrain[i, j]) else pose[2]
+                path.append([round(x, 2), round(y, 2), round(z, 2)])
+            length = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
+            gz = path[-1][2]
+            task.set_plan('moving', (round(gx, 2), round(gy, 2), gz), path, length)
+            zone_owner[zone] = task.id
+        if generation == self.generation:
+            self.publish(grid, zone_owner, active)
+
+    def recheck(self, workers, columns, robots, cell):
+        """Compare each robot's map with the oldest one; move a map whose offset is
+        confirmed by two comparisons in a row. True when a map was moved."""
+        ready = [k for k, rows in enumerate(columns) if len(rows) > 500 and robots[k]['pose']]
+        if len(ready) < 2:
+            self.report = []
+            return False
+        base = max(ready, key=lambda k: workers[k].integrated)
+        report, moved = [], False
+        for k in ready:
+            if k == base:
+                continue
+            worker = workers[k]
+            result = consistency.compare(columns[base], columns[k], robots[k]['pose'][:2], cell)
+            entry = dict(robot=worker.config['id'], reference=workers[base].config['id'], state=result['state'],
+                         match=round(result['match'], 2), shift_m=round(result['shift_m'], 2),
+                         yaw_deg=round(result['yaw_deg'], 1), lift_m=round(result['lift_m'], 2))
+            if result['state'] == 'offset':
+                previous = self.offsets.get(worker.config['id'])
+                self.offsets[worker.config['id']] = result['move']
+                if previous is not None and np.abs(previous-result['move'])[:3, 3].max() < 0.2:
+                    worker.reanchor(result['move'], f"carte recalée sur {workers[base].config['name']} : "
+                                    f"{result['shift_m']:.2f} m, {result['yaw_deg']:+.1f}°, {result['lift_m']:+.2f} m en hauteur")
+                    self.offsets.pop(worker.config['id'])
+                    self.memory = {}
+                    entry['state'], moved = 'moved', True
+            else:
+                self.offsets.pop(worker.config['id'], None)
+            report.append(entry)
+        self.report = report
+        return moved
+
+    def publish(self, grid, zone_owner, active):
+        given_up = list(self.given_up)
+        zone_list = []
+        for index, zone in enumerate(grid.zones):
+            zi, zj = zone['cells']
+            x, y = grid.world(*zone['centre'])
+            step = max(1, len(zi)//24)
+            points = [[round((j+grid.x0+.5)*grid.cell, 2), round((i+grid.y0+.5)*grid.cell, 2),
+                       round(float(np.nan_to_num(grid.terrain[i, j])), 2)] for i, j in zip(zi[::step], zj[::step])]
+            zone_list.append(dict(x=round(x, 2), y=round(y, 2), gain=round(zone['gain'], 1),
+                                  robot=zone_owner.get(index), points=points))
+        ii, jj = np.nonzero(grid.cls)
+        rows = np.empty((len(ii), 4), dtype=np.float32)
+        rows[:, 0], rows[:, 1] = jj+grid.x0, ii+grid.y0
+        rows[:, 2] = np.nan_to_num(grid.terrain[ii, jj])
+        rows[:, 3] = grid.cls[ii, jj]
+        with self.lock:
+            self.map_bytes = rows.tobytes()
+            self.map_version += 1
+            self.summary = dict(available=bool(self.tasks), active=active,
+                explored_m2=round(grid.explored_m2), zones=zone_list, cell=grid.cell,
+                map_version=self.map_version, given_up=[[round(x, 2), round(y, 2)] for x, y in given_up],
+                check=list(self.report))
+
+    def status(self):
+        with self.lock:
+            summary = dict(self.summary)
+        summary['robots'] = {task.id: task.public() for task in self.tasks.values()}
+        summary['active'] = self.active
+        return summary
+
+    def binary(self):
+        with self.lock:
+            return self.map_bytes, self.map_version
+
+    # --- Driving ----------------------------------------------------------
+    def drive_loop(self):
+        period = 0.1
+        while self.running:
+            started = time.monotonic()
+            self.deadman.beat(any(task.silent > 0 or task.command != (0.0, 0.0) for task in self.tasks.values()))
+            for task in self.tasks.values():
+                try:
+                    self.drive(task, period)
+                except Exception as error:
+                    print(f'pilotage {task.id} : {error!r}', flush=True)
+                    self.send(task, 0.0, 0.0)
+            time.sleep(max(0.01, period-(time.monotonic()-started)))
+
+    def send(self, task, linear, angular):
+        task.command = (linear, angular)
+        task.worker.source.command(linear, angular)
+        if linear or angular:
+            task.silent = 15      # zeros to send once it has to stop
+
+    def halt(self, task, status=None):
+        """Zero velocity, repeated for a second and a half after the last motion
+        (the simulator keeps the last command it received), then silence: a robot
+        that this program is not driving is left to whoever else commands it."""
+        with task.lock:
+            task.driver_status = status
+        if task.silent > 0:
+            self.send(task, 0.0, 0.0)
+            task.silent -= 1
+        else:
+            task.command = (0.0, 0.0)
+
+    def drive(self, task, dt):
+        config, worker, source = self.config, task.worker, task.worker.source
+        with task.lock:
+            status, path = task.status, task.path
+        if not self.active or status != 'moving' or len(path) < 2:
+            return self.halt(task)
+        pose = source.latest_pose()            # (x, y, z, yaw, sim stamp, wall age)
+        if pose is None or pose[5] > 2.0:
+            return self.halt(task, 'nopose')
+        x, y, z, yaw, stamp, _ = pose
+        with worker.state_lock:
+            scan_age = None if worker.completed_at is None else time.monotonic()-worker.completed_at
+            scan, scan_stamp = worker.scan_bytes, worker.scan_stamp
+        # No recent scan, in wall time or in the robot's own time: do not drive blind.
+        if scan_age is None or scan_age > 6.0 or scan_stamp is None or stamp-scan_stamp > 1.5:
+            return self.halt(task, 'nolidar')
+
+        # Something moving close by: wait for it to pass. The robots themselves are
+        # not "something" (each is seen moving by the others' LiDAR): they are
+        # planned around, and waiting for one another would freeze them all.
+        fleet = [(x, y)]
+        for other in self.workers.values():
+            with other.state_lock:
+                if other.pose:
+                    fleet.append(other.pose[:2])
+        for other in self.workers.values():
+            with other.state_lock:
+                moving = [o for o in other.objects if o['moving']]
+            for item in moving:
+                if math.hypot(item['x']-x, item['y']-y) < 2.5 and \
+                        all(math.hypot(item['x']-fx, item['y']-fy) > 1.5 for fx, fy in fleet):
+                    return self.halt(task, 'giveway')
+
+        # Pure pursuit: aim at the point of the path one lookahead away.
+        points = np.asarray(path)[:, :2]
+        gaps = np.hypot(*(points-[x, y]).T)
+        nearest = int(np.argmin(gaps[1:]))+1 if len(points) > 2 else 1
+        target = points[-1]
+        for k in range(nearest, len(points)):
+            if math.hypot(points[k][0]-x, points[k][1]-y) >= config['lookahead_m']:
+                target = points[k]
+                break
+        remaining = math.hypot(points[-1][0]-x, points[-1][1]-y)
+        if remaining < config['goal_tolerance_m']*0.6:
+            return self.halt(task)
+        heading = math.atan2(target[1]-y, target[0]-x)
+        error = (heading-yaw+math.pi) % (2*math.pi)-math.pi
+        task.turning = abs(error) > (0.5 if task.turning else 0.9)
+        angular = float(np.clip(1.6*error, -config['turn_rps'], config['turn_rps']))
+        linear = 0.0 if task.turning else config['speed_mps']*math.cos(error)**2*min(1.0, 0.3+remaining/1.5)
+
+        # Stuck: told to advance or to turn, yet nothing happens for several seconds
+        # of the robot's own time.
+        task.history.append((stamp, x, y, linear, yaw, angular))
+        task.history = [h for h in task.history if h[0] >= stamp-8.0]
+        if stamp < task.reverse_until:
+            with task.lock:
+                task.driver_status = 'stuck'
+            return self.send(task, -0.25, 0.0)
+        span = task.history[-1][0]-task.history[0][0]
+        if span > 6.0 and min(h[3] for h in task.history) > 0.2 and \
+                math.hypot(x-task.history[0][1], y-task.history[0][2]) < 0.25:
+            self.blocked.append((x+0.7*math.cos(yaw), y+0.7*math.sin(yaw), 0.5, time.monotonic()+180))
+            task.reverse_until = stamp+2.0
+            task.history = []
+            return self.send(task, -0.25, 0.0)
+        if span > 6.0 and all(h[3] == 0 and abs(h[5]) >= 0.5 for h in task.history):
+            turned = np.unwrap([h[4] for h in task.history])
+            if abs(turned[-1]-turned[0]) < 0.3:
+                # Pivoting against something: mark that side, back off, plan again.
+                side = 1.0 if angular > 0 else -1.0
+                self.blocked.append((x-0.7*side*math.sin(yaw), y+0.7*side*math.cos(yaw), 0.5,
+                                     time.monotonic()+180))
+                task.reverse_until = stamp+1.5
+                task.history = []
+                return self.send(task, -0.25, 0.0)
+
+        # Last line of defence: returns of the live scan standing just ahead.
+        status = None
+        if linear > 0 and len(scan) >= 16:
+            cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
+            c, s = math.cos(yaw), math.sin(yaw)
+            dx, dy = cloud[:, 0]-x, cloud[:, 1]-y
+            ahead, side = dx*c+dy*s, -dx*s+dy*c
+            base = float(worker.cache.ground_at([[x, y]], 3.0)[0])
+            base = z-0.3 if math.isnan(base) else base
+            height = cloud[:, 2]-base
+            reach = config['robot_radius_m']+0.3+0.6*linear
+            hit = (cloud[:, 3] != 1) & (ahead > config['robot_radius_m']-0.1) & (ahead < reach) \
+                & (np.abs(side) < config['robot_radius_m']-0.1) & (height > 0.2) & (height < 1.3)
+            if int(hit.sum()) >= 3:
+                linear, status = 0.0, 'blocked'
+                task.blocked_since = task.blocked_since or stamp
+                if stamp-task.blocked_since > 3.0:
+                    # The map did not see it coming: mark the spot so that the next plan avoids it.
+                    self.blocked.append((float(cloud[hit, 0].mean()), float(cloud[hit, 1].mean()), 0.4,
+                                         time.monotonic()+120))
+                    task.blocked_since = None
+            else:
+                task.blocked_since = None
+        with task.lock:
+            task.driver_status = status
+        # Gentle acceleration, immediate braking.
+        previous = task.command[0]
+        linear = min(linear, previous+1.5*dt) if linear > previous else linear
+        self.send(task, linear, angular)

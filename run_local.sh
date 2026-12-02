@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run the viewer directly on this machine, without Docker or ROS: enough for the
+# robots received over Zenoh and for the demo. Robots with a ROS source need
+# ./start.sh instead.
+#   ./run_local.sh                      robots.json, on its port
+#   ./run_local.sh robots.demo.json     the demo
+#   PORT=8091 ./run_local.sh            another port
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+native=perception/native
+if [[ ! -f $native.so || $native.cpp -nt $native.so ]]; then
+    g++ -std=c++17 -O3 -fPIC -shared -pthread -fopenmp $native.cpp -o $native.so.new
+    mv $native.so.new $native.so
+fi
+[[ -d vendor/zenoh && -d vendor/scipy ]] || python3 tools/install_dependencies.py
+exec env PYTHONDONTWRITEBYTECODE=1 python3 -m viewer.server "$@"

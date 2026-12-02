@@ -1,0 +1,93 @@
+{
+  "host": "127.0.0.1",
+  "port": 8091,
+  "robots": [
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-a",
+      "name": "Démo · Alpha",
+      "color": "#ffb454",
+      "start": [
+        -6,
+        -1,
+        180
+      ]
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-b",
+      "name": "Démo · Bravo",
+      "color": "#9ba6ff",
+      "start": [
+        6,
+        1,
+        0
+      ]
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-c",
+      "name": "Démo · Charlie",
+      "color": "#65e5c4",
+      "start": [
+        0,
+        -6,
+        -90
+      ]
+    }
+  ],
+  "ground_workers": 3,
+  "exploration": {
+    "speed_mps": 1.2,
+    "radius_m": 80,
+    "autostart": true
+  }
+}

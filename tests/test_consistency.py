@@ -1,0 +1,187 @@
+"""Coherence of the maps: registration, per-scan monitor, comparison between robots."""
+import math
+import unittest
+import numpy as np
+from perception import consistency as C
+from perception.native_backend import SpatialCache
+from sources import synthetic_lidar as L
+from sources.demo_source import scene
+from viewer.stream_worker import RobotWorker, calculate_ground, carry
+
+SCENE = scene('yard')
+SCENE.movers.clear()       # a still world: every disagreement comes from the frame
+
+
+def scan(x, y, heading=0.0):
+    origin = np.array([x, y, float(SCENE.ground_z(x, y))+0.9])
+    rotation = L.yaw_matrix(heading)
+    sensor, _ = L.cast(SCENE, origin, rotation, 0.0, columns=360)
+    return sensor, rotation, origin
+
+
+def drive(count, start=(-6.0, 0.0), step=0.15):
+    return [scan(start[0]+step*k, start[1]) for k in range(count)]
+
+
+class Replay:
+    """What RobotWorker.finish does, without threads: review, correct, insert."""
+
+    def __init__(self):
+        self.cache, self.monitor = SpatialCache({}), C.Monitor({})
+        self.frame, self.held, self.notes, self.stamp = np.eye(4), 0, [], 0.0
+
+    def feed(self, sensor, rotation, origin, jump=None, elapsed=0.1):
+        self.stamp += elapsed
+        points = sensor @ rotation.T+origin
+        ground, _ = calculate_ground(points, origin, {})
+        pose = [origin[0], origin[1], origin[2]-0.45, 0.0]
+        move = self.frame if jump is None else self.frame @ jump
+        points, rotation, origin, pose = carry(move, points, rotation, origin, pose)
+        verdict, fix, text = self.monitor.review(self.cache, points, ground, pose, self.stamp)
+        if verdict == 'correct':
+            points, rotation, origin, pose = carry(fix, points, rotation, origin, pose)
+            self.frame = fix @ self.frame
+            self.notes.append(text)
+        elif verdict in ('hold', 'reset'):
+            self.held += 1
+            self.notes.append(verdict)
+            return verdict
+        self.cache.update(points, sensor, ground, rotation, origin, self.stamp)
+        return verdict
+
+    def obstacles(self):
+        return int((self.cache.columns()[:, 4] >= 3).sum())
+
+
+class RegisterTests(unittest.TestCase):
+    def test_recovers_a_shift_and_a_rotation(self):
+        replay = Replay()
+        for frame in drive(25):
+            replay.feed(*frame)
+        reference = C.cells_of(replay.cache.columns())
+        sensor, rotation, origin = scan(-2.0, 0.0)
+        points = sensor @ rotation.T+origin
+        ground, _ = calculate_ground(points, origin, {})
+        for shift_x, shift_y, degrees in ((0, 0, 0), (0.8, -0.5, 6), (-2.0, 1.5, -9)):
+            jump = C.about(math.radians(degrees), origin[:2], (shift_x, shift_y))
+            moved = points @ jump[:3, :3].T+jump[:3, 3]
+            centre = (jump @ [origin[0], origin[1], 0, 1])[:2]
+            found = C.register(*reference, C.body_points(moved, ground, origin[2]), centre)
+            self.assertGreater(found['match'], 0.8)
+            left = C.describe(C.about(found['yaw'], found['centre'], (found['dx'], found['dy'])) @ jump)
+            self.assertLess(left[0], 0.2, (shift_x, shift_y, degrees))
+            self.assertLess(abs(left[1]), 1.0)
+        replay.cache.close()
+
+    def test_nothing_to_compare_gives_no_answer(self):
+        empty = np.zeros((0, 2), dtype=np.int32)
+        self.assertIsNone(C.register(empty, empty, np.zeros((500, 2)), (0, 0)))
+
+
+class MonitorTests(unittest.TestCase):
+    def run_jump(self, jump):
+        replay, frames = Replay(), drive(60)
+        for frame in frames[:35]:
+            self.assertEqual(replay.feed(*frame), 'accept')
+        before = replay.obstacles()
+        for frame in frames[35:]:
+            replay.feed(*frame, jump=jump)
+        return replay, before
+
+    def test_consistent_scans_are_never_corrected(self):
+        replay, _ = self.run_jump(None)
+        self.assertEqual((replay.notes, replay.held), ([], 0))
+        np.testing.assert_array_equal(replay.frame, np.eye(4))
+        replay.cache.close()
+
+    def test_frame_jump_is_corrected_instead_of_stacking_a_second_world(self):
+        jump = C.motion(math.radians(7), 0.9, -0.6, 0.4)       # odometry restarted elsewhere
+        replay, before = self.run_jump(jump)
+        left = C.describe(replay.frame @ jump)
+        self.assertLess(left[0], 0.25)
+        self.assertLess(abs(left[1]), 1.5)
+        self.assertLess(abs(left[2]), 0.08)
+        self.assertLessEqual(replay.held, 2)       # the two scans that confirmed it
+        self.assertLess(replay.obstacles(), before*1.6)          # one world, grown a little by the drive
+        replay.cache.close()
+
+    def test_one_odd_scan_changes_nothing(self):
+        # A jolt: a single sweep 2 m and 6° off, then the robot is back where it was.
+        replay, frames = Replay(), drive(60)
+        for frame in frames[:35]:
+            replay.feed(*frame)
+        self.assertEqual(replay.feed(*frames[35], jump=C.motion(math.radians(6), 2.0, -1.0, 0.4)), 'hold')
+        for frame in frames[36:]:
+            self.assertEqual(replay.feed(*frame), 'accept')
+        np.testing.assert_array_equal(replay.frame, np.eye(4))
+        replay.cache.close()
+
+    def test_height_jump_alone(self):
+        replay, _ = self.run_jump(C.motion(z=-0.5))
+        self.assertAlmostEqual(replay.frame[2, 3], 0.5, delta=0.06)
+        self.assertLess(C.describe(replay.frame)[0], 0.05)
+        replay.cache.close()
+
+    def test_robot_moved_within_the_same_frame_keeps_its_map(self):
+        replay, frames = Replay(), drive(60)
+        for frame in frames[:30]:
+            replay.feed(*frame)
+        self.assertEqual(replay.feed(*frames[59], elapsed=0.1), 'accept')   # 4 m away, 0.1 s later
+        self.assertEqual(replay.notes, [])
+        replay.cache.close()
+
+    def test_scan_that_fits_nowhere_is_held_then_the_map_is_rebuilt(self):
+        replay = Replay()
+        replay.monitor.patience = 4
+        for frame in drive(30):
+            replay.feed(*frame)
+        # Same place according to the odometry, but upside down heights and another world.
+        sensor, rotation, origin = scan(20.0, -2.0, 2.0)
+        verdicts = [replay.feed(sensor, rotation, origin+[0, 0, 0.6], jump=C.motion(0, -22.0, 2.0, 0)) for _ in range(4)]
+        self.assertEqual(verdicts, ['hold', 'hold', 'hold', 'reset'])
+        replay.cache.close()
+
+
+class FleetTests(unittest.TestCase):
+    def build(self, start, alignment=None):
+        cache, stamp = SpatialCache({}), 0.0
+        for sensor, rotation, origin in drive(22, start):
+            stamp += 0.1
+            points = sensor @ rotation.T+origin
+            ground, _ = calculate_ground(points, origin, {})
+            if alignment is not None:
+                points, rotation, origin, _ = carry(alignment, points, rotation, origin, [0, 0, 0, 0])
+            cache.update(points, sensor, ground, rotation, origin, stamp)
+        return cache
+
+    def test_misplaced_map_is_found_and_moved_onto_the_other(self):
+        first = self.build((-6.0, 0.5))
+        wrong = C.motion(math.radians(5), 1.0, -0.7, 0.3)
+        worker = RobotWorker(dict(id='b', name='B', color='#fff', frame='odom', base_frame='base'), None)
+        with worker.cache_lock:           # its snapshot thread reads the cache
+            worker.cache.close()
+            worker.cache = self.build((-4.0, -2.5), wrong)
+        self.assertEqual(C.compare(first.columns(), self.build((-4.0, -2.5)).columns(), (-2.0, -2.5))['state'], 'ok')
+        found = C.compare(first.columns(), worker.cache.columns(), (wrong @ [-2.0, -2.5, 0, 1])[:2])
+        self.assertEqual(found['state'], 'offset')
+        left = C.describe(found['move'] @ wrong)
+        self.assertLess(left[0], 0.25)
+        self.assertLess(abs(left[1]), 1.5)
+        self.assertLess(abs(left[2]), 0.1)
+        points_before = len(worker.cache.snapshot()[0])
+        worker.reanchor(found['move'], 'test')
+        # The map was moved, not dropped (turned points may share a 5 cm voxel).
+        self.assertGreater(len(worker.cache.snapshot()[0]), 0.85*points_before)
+        self.assertEqual(C.compare(first.columns(), worker.cache.columns(), (-2.0, -2.5))['state'], 'ok')
+        np.testing.assert_allclose(worker.frame, found['move'])
+        # Reset on demand: the corrections go with the map.
+        epoch = worker.epoch
+        worker.reset_map()
+        self.assertEqual(worker.epoch, epoch+1)
+        np.testing.assert_array_equal(worker.frame, np.eye(4))
+        worker.running = False
+        first.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

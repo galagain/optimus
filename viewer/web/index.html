@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optimus</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/cloud_renderer.js"></script>
+<script defer src="/app.js"></script>
+</head>
+<body>
+<canvas id="cloud" aria-hidden="true"></canvas>
+<canvas id="map" tabindex="0" aria-label="Carte LiDAR commune. Glisser pour tourner, molette pour zoomer."></canvas>
+
+<header>
+  <button id="title" aria-expanded="false" aria-controls="robots" title="Afficher ou masquer les robots">
+    <span id="status" class="dot" role="status" aria-label="Connexion"></span>
+    <strong>Optimus</strong><small id="title-count"></small>
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+  </button>
+</header>
+
+<nav id="robots" aria-label="Robots"></nav>
+
+<canvas id="minimap" hidden aria-label="Carte vue de dessus. Cliquer pour y centrer la vue."></canvas>
+
+<p id="empty" role="status">En attente d’un robot</p>
+
+<div class="bar" role="toolbar" aria-label="Affichage">
+  <div class="group">
+    <button id="scene" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 12.5v-6l3-2 2.5 2v6M8 12.5V4l5.5 2.5v6M1.5 12.5h13"/></svg><span>Démo</span>
+    </button>
+    <button id="explore" hidden aria-pressed="false">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path class="play" d="M5 3.5v9l7-4.5z"/><path class="stop" d="M4.5 4.5h7v7h-7z"/></svg><span>Explorer</span>
+    </button>
+  </div>
+  <div class="group" role="group" aria-label="Couleurs">
+    <button data-mode="classes" class="on">Classes</button>
+    <button data-mode="elevation">Élévation</button>
+    <button data-mode="explore" hidden>Exploration</button>
+    <button data-mode="rgb" hidden title="La carte aux couleurs des caméras">RGB</button>
+    <button data-mode="robot">Robots</button>
+  </div>
+  <div class="group" id="legend" role="group" aria-label="Classes affichées">
+    <button data-class="1" class="on"><i style="background:var(--ground)"></i>Sol</button>
+    <button data-class="2" class="on"><i style="background:var(--static)"></i>Statique</button>
+    <button data-class="3" class="on"><i style="background:var(--dynamic)"></i>Dynamique</button>
+  </div>
+  <div class="group" id="legend-explore" role="img" aria-label="Carte d’exploration : libre, obstacle, pente, frontière" hidden>
+    <span><i style="background:#1e4650"></i>Libre</span><span><i style="background:#c6cdd6"></i>Obstacle</span>
+    <span><i style="background:#d89442"></i>Pente</span><span><i style="background:#8ce4f0"></i>Frontière</span>
+  </div>
+  <div class="group" id="legend-rgb" role="status" hidden></div>
+  <div class="group" id="scale" role="img" aria-label="Échelle d’élévation" hidden>
+    <span id="scale-low"></span><i class="ramp"></i><span id="scale-high"></span>
+  </div>
+  <div class="group">
+    <button id="fit" title="Recentrer (F)" aria-label="Recentrer">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>
+    </button>
+    <button id="export" title="Exporter en PLY" aria-label="Exporter en PLY">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11"/></svg>
+    </button>
+    <button id="reset" title="Réinitialiser toute la carte" aria-label="Réinitialiser toute la carte">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4M2.5 2v3h3"/></svg><span></span>
+    </button>
+  </div>
+</div>
+
+<output id="explored"></output>
+<output id="count"></output>
+</body>
+</html>

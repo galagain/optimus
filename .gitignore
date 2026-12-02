@@ -1,0 +1,24 @@
+# Local browser state may contain cookies and account data.
+browser-profile/
+# Downloaded/reproducible dependencies and compilation artifacts.
+vendor/
+downloads/
+__pycache__/
+*.py[cod]
+*.so
+*.so.new
+check_shaders
+.venv/
+# Never version local credentials.
+.env
+.env.*
+!.env.example
+*.pem
+
+# Recordings and captures made from the viewer.
+*.mp4
+optimus-frames-*/
+
+# The internship report and its figures stay on this machine: not ours to publish.
+docs/stage.pdf
+docs/stage-algorithme*.png

@@ -1,0 +1,443 @@
+"""Loss-accounted reception, parallel ground preparation and ordered cache updates.
+
+The worker is independent from the transport: a source (ROS 2 or Zenoh) hands it
+`Scan` objects and a `lookup(target, source, stamp)` giving the pose at scan time.
+"""
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+import math
+import multiprocessing
+import queue
+import threading
+import time
+import numpy as np
+import project
+from perception.consistency import Monitor, describe
+from perception.native_backend import SpatialCache
+from perception.objects import Tracker
+from sources.base import TransformUnavailable
+
+
+# What a viewer elsewhere on the network receives, so that a few spectators on
+# Wi-Fi do not saturate it: the map capped and renewed slowly, the scan thinned.
+LIGHT_MAP_POINTS = 150000
+LIGHT_MAP_PERIOD_S = 8.0
+LIGHT_SCAN_STRIDE = 3
+
+
+def carry(move, points, rotation, origin, pose):
+    """A scan and its pose taken through a rigid 4×4 `move` (rotation about the vertical)."""
+    turn, shift = move[:3, :3], move[:3, 3]
+    position = turn @ np.asarray(pose[:3])+shift
+    yaw = pose[3]+math.atan2(move[1, 0], move[0, 0])
+    return points @ turn.T+shift, turn @ rotation, turn @ origin+shift, [*position.tolist(), yaw]
+
+
+def calculate_ground(points, origin, config):
+    """Ground mask of one scan. `ground_method`: "terrain" (default, robust to
+    slopes and sparse scans) or "stage" (PCA normals and angular votes of the report)."""
+    start = time.monotonic()
+    if config.get('ground_method', 'terrain') == 'stage':
+        from perception.stage.ground import ground_mask
+        mask = ground_mask(points, origin, passes=config.get('ground_passes', 5),
+            repetitions=config.get('ground_repetitions', 5),
+            angle_deg=config.get('ground_angle_deg', 5))
+    else:
+        from perception.terrain_ground import terrain_ground
+        mask = terrain_ground(points, origin, max_slope_deg=config.get('ground_max_slope_deg', 30),
+            tolerance=config.get('ground_tolerance_m', 0.15),
+            vegetation=config.get('ground_vegetation_m', 0.35))
+    return mask, (time.monotonic()-start)*1000
+
+
+def ground_pool(workers):
+    return ProcessPoolExecutor(max_workers=workers,
+                               mp_context=multiprocessing.get_context('spawn'))
+
+
+class RobotWorker:
+    def __init__(self, config, pool, lookup=None):
+        self.config = config
+        self.lookup = lookup
+        self.source = None   # set by the server when the transport can also command the robot
+        self.pool = pool
+        self.queue = queue.Queue()  # No sampling or newest-frame replacement.
+        self.state_lock = threading.Lock()
+        self.cache_lock = threading.Lock()
+        self.cache = SpatialCache(config)
+        self.tracker = Tracker(config)
+        self.objects = []
+        # Coherence of the map: every scan is checked before it joins it (perception/consistency.py).
+        # `frame` is the correction found so far, applied after the configured alignment;
+        # `moves` lists its successive steps, for the scans already on their way.
+        self.monitor = Monitor(config) if config.get('consistency', True) else None
+        self.frame, self.moves = np.eye(4), []
+        self.frame_lock = threading.Lock()
+        self.integrated = 0      # scans in the map since it was last rebuilt
+        self.notice = None       # (text, wall time) of the last correction, for the viewer
+        self.camera_error = ''
+        self.light = None        # (map bytes, elevation bytes, version, epoch, wall time) for remote viewers
+        restore = config.get('restore_geometry')
+        if restore:
+            path = project.ROOT / restore
+            geometry = np.fromfile(path,dtype=np.float32).reshape(-1,4)
+            if not np.isfinite(geometry).all():
+                raise ValueError('Invalid geometry snapshot')
+            self.cache.restore(geometry)
+        self.epoch = 0
+        self.reset_counter = None
+        self.first_received = None
+        self.last_received = None
+        self.rate_window = deque()
+        self.cache_epoch = 0
+        self.running = True
+        self.scan_bytes = b''
+        self.map_bytes = b''
+        self.map_version = 0
+        self.map_epoch = 0
+        self.elevation_bytes = b''
+        self.metrics = dict(received_scans=0, processed_scans=0, tf_errors=0, held_scans=0,
+            processing_errors=0, reset_scans=0, received_points=0, processed_points=0,
+            scan_points=0, map_points=0, invalid_points=0, processing_ms=0,
+            ground_ms=0, cache_ms=0, latency_ms=0, input_hz=0, processed_hz=0,
+            evaluated_points=0, active_tiles=0, total_tiles=0, window_scans=0, window_s=0,
+            counts=[0,0,0,0])
+        self.pose = None
+        self.trail = []
+        self.error = 'En attente du LiDAR'
+        self.completed_at = None
+        self.scan_stamp = None   # sensor time of the last scan processed
+        self.source_received_at = None
+        self.ground_count = 0
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.snapshot_thread = threading.Thread(target=self.snapshots, daemon=True)
+        self.thread.start()
+        self.snapshot_thread.start()
+
+    def receive(self, scan):
+        now = time.monotonic()
+        with self.state_lock:
+            self.metrics['received_scans'] += 1
+            self.metrics['received_points'] += scan.raw_count
+            if self.first_received is None:
+                self.first_received = now
+            self.last_received = now
+            epoch = self.epoch
+            self.rate_window.append((now, 1, 0))
+        self.queue.put((epoch, scan, now))
+
+    def reset(self, counter):
+        with self.state_lock:
+            if self.reset_counter is not None and counter != self.reset_counter:
+                self.epoch += 1
+            self.reset_counter = counter
+
+    def restart(self):
+        """The source started over (new odometry or simulation): drop the map."""
+        with self.state_lock:
+            self.epoch += 1
+
+    def stop(self):
+        """End this robot's threads and free its map (the viewer is changing scene)."""
+        self.running = False
+        for thread in (self.thread, self.snapshot_thread):
+            thread.join(timeout=5)
+        with self.cache_lock:
+            self.cache.close()
+
+    def reset_map(self):
+        """Forget everything this robot has mapped, and the frame corrections found
+        so far: the map starts again from the next scan."""
+        with self.frame_lock:
+            self.frame = np.eye(4)
+        self.notice = None
+        self.restart()
+
+    def transform(self, scan):
+        rotation, origin = self.lookup(self.config['frame'], scan.frame, scan.stamp)
+        base_rotation, position = self.lookup(self.config['frame'], self.config['base_frame'], scan.stamp)
+        sensor = scan.load()
+        x,y,degrees = self.config.get('alignment',[0,0,0])
+        angle = math.radians(degrees)
+        c,s = math.cos(angle),math.sin(angle)
+        alignment = np.array([[c,-s,0],[s,c,0],[0,0,1]])
+        rotation = alignment @ rotation
+        origin = alignment @ origin + np.array([x,y,0])
+        points = sensor @ rotation.T + origin
+        position = alignment @ position + np.array([x,y,0])
+        yaw = math.atan2(base_rotation[1,0],base_rotation[0,0])+angle
+        with self.frame_lock:
+            frame, version = self.frame, len(self.moves)
+        points, rotation, origin, pose = carry(frame, points, rotation, origin, [*position.tolist(),yaw])
+        return points, sensor, rotation, origin, pose, scan.time, version, scan.frame
+
+    def aligned_pose(self, base_rotation, position):
+        """[x, y, z, yaw] of the robot base in the common frame."""
+        x, y, degrees = self.config.get('alignment', [0, 0, 0])
+        angle = math.radians(degrees)
+        c, s = math.cos(angle), math.sin(angle)
+        alignment = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        position = alignment @ np.asarray(position)+np.array([x, y, 0])
+        yaw = math.atan2(base_rotation[1, 0], base_rotation[0, 0])+angle
+        frame = self.frame
+        position = frame[:3, :3] @ position+frame[:3, 3]
+        return [*position.tolist(), yaw+math.atan2(frame[1, 0], frame[0, 0])]
+
+    def note(self, text):
+        self.notice = (text, time.monotonic())
+        print(f"{self.config['id']} : {text}", flush=True)
+
+    def reanchor(self, move, text):
+        """Move the whole map of this robot (and its frame from now on) by `move`:
+        another robot's map showed that it was misplaced."""
+        turn, shift = move[:3, :3], move[:3, 3]
+        with self.cache_lock:
+            geometry = self.cache.snapshot()[0].copy()
+            geometry[:, :3] = geometry[:, :3] @ turn.T+shift
+            cell = self.cache.elevation_cell
+            rows = self.cache.columns().copy()
+            centres = np.column_stack(((rows[:, :2]+0.5)*cell, np.zeros(len(rows)))) @ turn.T+shift
+            rows[:, :2] = centres[:, :2]
+            rows[:, 2] += shift[2]
+            rows[:, 5] += shift[2]
+            previous, self.cache = self.cache, SpatialCache(self.config)
+            self.cache.restore(geometry)
+            self.cache.import_columns(rows)
+            previous.close()
+            with self.frame_lock:
+                self.frame = move @ self.frame
+                self.moves.append(move)
+            self.tracker.reset()
+            if self.monitor:
+                self.monitor.reset()
+            if getattr(self.source, 'camera', None):
+                self.source.camera.clear()       # colours are repainted in the moved frame
+            with self.state_lock:
+                self.objects = []
+                self.trail = [[round(float(v), 2) for v in turn @ np.asarray(point)+shift] for point in self.trail]
+                if self.pose:
+                    self.pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), self.pose)[3]
+        self.note(text)
+
+    def reset_cache_if_needed(self):
+        if self.cache_epoch == self.epoch:
+            return
+        with self.cache_lock:
+            self.cache.close()
+            self.cache = SpatialCache(self.config)
+            self.tracker.reset()
+            if self.monitor:
+                self.monitor.reset()
+            if getattr(self.source, 'camera', None):
+                self.source.camera.clear()
+            self.integrated = 0
+            self.cache_epoch = self.epoch
+            with self.state_lock:
+                self.scan_bytes = b''
+                self.map_bytes = b''
+                self.elevation_bytes = b''
+                self.objects = []
+                self.map_epoch = self.epoch
+                self.map_version = 0
+                self.metrics['map_points'] = 0
+                self.metrics['counts'] = [0,0,0,0]
+                self.pose = None
+                self.trail = []
+                self.error = 'Réinitialisation de l’odométrie'
+
+    def fail(self, counter, error):
+        with self.state_lock:
+            self.metrics[counter] += 1
+            self.error = str(error)[:250]
+
+    def run(self):
+        pending = None
+        futures = deque()
+        while self.running:
+            self.reset_cache_if_needed()
+            if pending is None and len(futures) < 8:
+                try:
+                    pending = self.queue.get_nowait()
+                except queue.Empty:
+                    pass
+            if pending is not None:
+                epoch, scan, received = pending
+                if epoch != self.epoch:
+                    self.fail('reset_scans', 'Scan antérieur au reset d’odométrie')
+                    pending = None
+                else:
+                    try:
+                        data = self.transform(scan)
+                        future = self.pool.submit(calculate_ground, data[0], data[3], self.config)
+                        futures.append((future, epoch, data, received, scan.raw_count))
+                        pending = None
+                    except TransformUnavailable as error:
+                        if time.monotonic()-received > 4:
+                            self.fail('tf_errors', error)
+                            pending = None
+                    except Exception as error:
+                        self.fail('processing_errors', error)
+                        pending = None
+            if futures and futures[0][0].done():
+                future, epoch, data, received, raw_count = futures.popleft()
+                if epoch != self.epoch:
+                    self.fail('reset_scans', 'Résultat antérieur au reset d’odométrie')
+                    continue
+                try:
+                    ground, ground_ms = future.result()
+                    self.finish(data, ground, ground_ms, received, raw_count, epoch)
+                except Exception as error:
+                    self.fail('processing_errors', error)
+            time.sleep(0.001)
+
+    def finish(self, data, ground, ground_ms, received, raw_count, epoch):
+        points, sensor, rotation, origin, pose, stamp, version, lidar = data
+        with self.cache_lock:
+            for move in self.moves[version:]:       # corrections found while this scan was on its way
+                points, rotation, origin, pose = carry(move, points, rotation, origin, pose)
+            if self.monitor:
+                verdict, move, text = self.monitor.review(self.cache, points, ground, pose, stamp)
+                if verdict == 'correct':
+                    points, rotation, origin, pose = carry(move, points, rotation, origin, pose)
+                    with self.frame_lock:
+                        self.frame = move @ self.frame
+                        self.moves.append(move)
+                    self.note(text)
+                elif verdict == 'hold':
+                    # Never inserted: a scan that contradicts the map would stack a second world on it.
+                    with self.state_lock:
+                        self.metrics['held_scans'] += 1
+                        self.error = text
+                    return
+                elif verdict == 'reset':
+                    self.note(text)
+                    self.restart()
+                    with self.state_lock:
+                        self.metrics['held_scans'] += 1
+                    return
+            labels, cache_metrics = self.cache.update(points, sensor, ground, rotation, origin, stamp)
+            self.integrated += 1
+            # While its camera is being watched, the scan takes the colours of the picture.
+            camera = getattr(self.source, 'camera', None)
+            if camera is not None and camera.subscribers:
+                try:
+                    camera.paint(sensor, points, lidar, stamp)
+                except Exception as error:      # no camera pose yet, odd image: the map does not depend on it
+                    self.camera_error = str(error)[:120]
+            objects = self.tracker.step(points, labels, stamp, self.cache.ground_at, origin[:2])
+        packed = np.empty((len(points),4),dtype=np.float32)
+        packed[:,:3] = points
+        packed[:,3] = labels
+        scan_bytes = packed.tobytes()
+        now = time.monotonic()
+        with self.state_lock:
+            if epoch != self.epoch:
+                self.metrics['reset_scans'] += 1
+                return
+            self.scan_bytes = scan_bytes
+            self.objects = objects
+            self.pose = pose
+            if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
+                self.trail = []      # the robot was moved: a new path starts here
+            if not self.trail or math.dist(self.trail[-1], pose[:3]) > 0.25:
+                self.trail.append([round(value,2) for value in pose[:3]])
+                if len(self.trail) > 2000:  # keep the whole path, at half the density
+                    self.trail = self.trail[::2]
+            self.metrics.update(cache_metrics)
+            self.metrics['processed_scans'] += 1
+            self.metrics['processed_points'] += len(points)
+            self.metrics['invalid_points'] += raw_count-len(points)
+            self.metrics['scan_points'] = len(points)
+            self.metrics['ground_ms'] = round(ground_ms,2)
+            self.metrics['processing_ms'] = round(ground_ms+cache_metrics['cache_ms'],2)
+            self.metrics['latency_ms'] = round((now-received)*1000,2)
+            self.rate_window.append((now,0,1))
+            self.ground_count = int(ground.sum())
+            self.completed_at = now
+            self.scan_stamp = stamp
+            self.source_received_at = received
+            self.error = ''
+
+    def snapshots(self):
+        while self.running:
+            start = time.monotonic()
+            with self.cache_lock:
+                epoch = self.cache_epoch
+                with self.state_lock:
+                    version = self.metrics['processed_scans']
+                points, counts = self.cache.snapshot()
+                elevation = self.cache.elevation()
+            data = points.tobytes()
+            with self.state_lock:
+                if epoch == self.epoch:
+                    self.map_bytes = data
+                    self.elevation_bytes = elevation.tobytes()
+                    self.map_version = version
+                    self.map_epoch = epoch
+                    self.metrics['counts'] = counts
+            time.sleep(max(0.05,1-(time.monotonic()-start)))
+
+    def light_snapshot(self):
+        """The map as remote viewers get it: at most LIGHT_MAP_POINTS points, renewed
+        every LIGHT_MAP_PERIOD_S seconds. Returns (map, elevation, version, epoch)."""
+        now = time.monotonic()
+        with self.state_lock:
+            light = self.light
+            fresh = light and light[3] == self.map_epoch and (light[2] == self.map_version
+                                                             or now-light[4] < LIGHT_MAP_PERIOD_S)
+            if not fresh:
+                cloud = np.frombuffer(self.map_bytes, dtype=np.float32).reshape(-1, 4)
+                step = max(1, -(-len(cloud)//LIGHT_MAP_POINTS))
+                light = self.light = (cloud[::step].tobytes(), self.elevation_bytes, self.map_version,
+                                      self.map_epoch, now)
+        return light[:4]
+
+    def status(self, light=False):
+        now = time.monotonic()
+        light_version = self.light_snapshot()[2] if light else None
+        with self.state_lock:
+            while self.rate_window and self.rate_window[0][0] < now-10:
+                self.rate_window.popleft()
+            metrics = dict(self.metrics)
+            duration = min(10, now-self.first_received) if self.first_received else 0
+            if duration > 0:
+                metrics['input_hz'] = round(sum(s[1] for s in self.rate_window)/duration,2)
+                metrics['processed_hz'] = round(sum(s[2] for s in self.rate_window)/duration,2)
+            metrics['pending_scans'] = (metrics['received_scans']-metrics['processed_scans']
+                -metrics['tf_errors']-metrics['processing_errors']-metrics['reset_scans']
+                -metrics['held_scans'])
+            age = None if self.source_received_at is None else round(now-self.source_received_at,2)
+            notice = self.notice[0] if self.notice and now-self.notice[1] < 20 else None
+            shift, turn, lift = describe(self.frame)
+            camera = getattr(self.source, 'camera', None)
+            # Pictures stay on the machine that runs the viewer: never across the network.
+            camera = camera.status() if camera and not light else dict(supported=False)
+            return dict(id=self.config['id'], name=self.config['name'], color=self.config['color'],
+                aligned=self.config.get('aligned',False), frame=self.config['frame'],
+                epoch=self.epoch, reset_count=self.reset_counter, age=age, pose=self.pose, error=self.error,
+                source=self.config.get('source','ros'), trail=list(self.trail),
+                objects=list(self.objects), elevation_cell=self.cache.elevation_cell,
+                notice=notice, camera=camera, correction=dict(shift_m=round(shift, 2), yaw_deg=round(turn, 1), lift_m=round(lift, 2)),
+                version=metrics['processed_scans'],
+                map_version=self.map_version if light_version is None else light_version,
+                map_count=len(self.map_bytes)//16, scan_count=metrics['scan_points'],
+                ground=dict(method=self.config.get('ground_method', 'terrain'), support=self.ground_count),
+                detection=dict(metrics, method='spatial_cache', cache_radius_m=self.cache.radius,
+                               voxel_m=self.cache.voxel, prediction_voxel_m=self.cache.prediction_voxel,
+                               history_seconds=self.cache.history_seconds,
+                               history_max_scans=self.cache.window, latch_labels=self.cache.latch))
+
+    def binary(self, layer, light=False):
+        if light and layer in ('map', 'elevation'):
+            cloud, elevation, version, epoch = self.light_snapshot()
+            return (cloud if layer == 'map' else elevation), version, epoch
+        if light:
+            with self.state_lock:
+                scan = np.frombuffer(self.scan_bytes, dtype=np.float32).reshape(-1, 4)[::LIGHT_SCAN_STRIDE]
+                return scan.tobytes(), self.metrics['processed_scans'], self.epoch
+        with self.state_lock:
+            if layer == 'map':
+                return self.map_bytes, self.map_version, self.map_epoch
+            if layer == 'elevation':
+                return self.elevation_bytes, self.map_version, self.map_epoch
+            return self.scan_bytes, self.metrics['processed_scans'], self.epoch

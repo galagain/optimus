@@ -1,0 +1,822 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+#include <deque>
+#include <memory>
+#include <vector>
+
+// Tight angular-voting loop; the ordering and random references are supplied by Python.
+extern "C" void angular_votes(const double* points, const int64_t* order, int count,
+                               const int64_t* starts, int repetitions, double sine,
+                               uint8_t* output) {
+    std::vector<int> votes(count, 0);
+    for (int repeat = 0; repeat < repetitions; ++repeat) {
+        int start = starts[repeat];
+        ++votes[start];
+        for (int direction : {-1, 1}) {
+            int reference = start;
+            for (int i = start + direction; i >= 0 && i < count; i += direction) {
+                const double* point = points + 3 * order[i];
+                const double* previous = points + 3 * order[reference];
+                double dx = point[0] - previous[0];
+                double dy = point[1] - previous[1];
+                double dz = point[2] - previous[2];
+                double distance = std::sqrt(dx*dx + dy*dy + dz*dz);
+                if (distance < 1e-9 || dz / distance < sine) {
+                    ++votes[i];
+                    if (distance > 1.0) reference = i;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < count; ++i) output[i] = votes[i] * 2 > repetitions;
+}
+
+struct Key {
+    int x, y, z;
+    bool operator==(const Key& other) const {
+        return x == other.x && y == other.y && z == other.z;
+    }
+};
+struct KeyHash {
+    size_t operator()(const Key& key) const {
+        size_t hash = std::hash<int>{}(key.x);
+        hash ^= std::hash<int>{}(key.y) + 0x9e3779b9 + (hash<<6) + (hash>>2);
+        hash ^= std::hash<int>{}(key.z) + 0x9e3779b9 + (hash<<6) + (hash>>2);
+        return hash;
+    }
+};
+constexpr int kWidth = 720;
+constexpr int kHeight = 180;
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTileM = 8.0;
+
+struct MapSample {
+    Key key;
+    std::array<float, 3> point;
+    bool ground;
+    int8_t score;  // ground observations minus the others, bounded: one odd scan does not flip it
+};
+static void observe(MapSample& sample, bool ground) {
+    int score = std::clamp(sample.score + (ground ? 1 : -1), -4, 4);
+    if (score == 0) score = ground ? 1 : -1;
+    sample.score = int8_t(score);
+    sample.ground = score > 0;
+}
+// Evidence of one prediction cell over the sliding window: one slot per scan.
+struct Votes {
+    std::vector<float> dynamic, stationary;
+    std::vector<uint64_t> frames;
+    explicit Votes(int window): dynamic(window, 0), stationary(window, 0), frames(window, 0) {}
+};
+struct Cell {
+    Key key;                       // prediction voxel, to reach the neighbouring cells
+    uint8_t raw = 0;               // decision from its own evidence, before its neighbours'
+    uint16_t still = 0;            // scans of the window that saw it in place
+    uint8_t support = 0;           // neighbours found moving in the current scan
+    uint64_t support_frame = 0;
+    std::array<float, 3> point;
+    std::unique_ptr<Votes> votes;  // only cells holding non-ground points vote
+    bool ground = true;
+    std::vector<MapSample> samples;
+    uint8_t label = 0;
+    uint8_t latched = 0;           // last decision reached inside a window
+    uint64_t seen = 0;
+};
+struct Tile {
+    std::unordered_map<Key, Cell, KeyHash> cells;
+    std::unordered_set<Cell*> active;
+};
+struct ActiveBatch {
+    uint64_t frame;
+    std::vector<std::pair<Tile*,Cell*>> touched;
+};
+struct Frame {
+    std::vector<float> depth;
+    std::array<double, 9> rotation;
+    std::array<double, 3> origin;
+    uint64_t number;
+    double stamp;
+};
+// 2.5D elevation map in the common frame: fused ground height of each column and
+// the top of the static objects standing on it. It is also the ground prior of
+// the next scans: a sparse or ambiguous scan is checked against the terrain
+// already established by the previous ones.
+struct Elevation {
+    float ground = NAN;            // fused terrain height
+    float weight = 0;              // ground observations, capped: recent scans dominate
+    float top = NAN;               // highest static (label 2) point of the column
+    int8_t obstacle = 0;           // evidence that something stands in the way of a robot, 0..kObstacleMax
+    float body = NAN;              // height of that evidence, to check later whether it is still there
+    uint64_t hit = 0;              // last scan that found something standing there
+    float stamp = 0;               // sensor time of the last look at this column, to rank the robots' opinions
+    uint64_t seen = 0;
+};
+static int64_t column_key(double x, double y, double size) {
+    return (int64_t(std::floor(x/size)) << 32) ^ (int64_t(std::floor(y/size)) & 0xffffffffLL);
+}
+struct Cache {
+    std::unordered_map<Key, Tile, KeyHash> tiles;
+    std::unordered_map<int64_t, Elevation> elevation;
+    double elevation_cell;
+    double clearance;              // height a robot needs: what hangs higher is not an obstacle
+    bool refine;
+    size_t promoted = 0, demoted = 0;
+    // Sliding window: the scans of the last `seconds`, at most `window` of them.
+    // Nothing older takes part in a prediction, whatever the size of the map.
+    std::deque<Frame> history;
+    std::deque<ActiveBatch> active_batches;
+    uint64_t frame = 0;
+    uint64_t oldest = 1;
+    int window;
+    double seconds;
+    bool latch;
+    bool filter;   // reject flickering evidence (foliage, grass) as motion
+    size_t size = 0;
+    size_t evaluated = 0;
+    size_t active_tiles = 0;
+    double voxel;
+    double radius;
+    double prediction_voxel;
+    size_t cells = 0;
+    double ratio;
+    std::mutex mutex;
+    Cache(double v, double r, double threshold, double prediction, int w, double s, bool l, bool f,
+          double e, bool g, double c):
+        elevation_cell(e), clearance(c), refine(g), window(w), seconds(s), latch(l), filter(f), voxel(v), radius(r),
+        prediction_voxel(prediction), ratio(threshold) {}
+};
+
+static Key voxel_key(const double* point, double size) {
+    return {int(std::floor(point[0]/size)), int(std::floor(point[1]/size)),
+            int(std::floor(point[2]/size))};
+}
+static bool projection(const double* point, int& u, int& v, double& range) {
+    range = std::sqrt(point[0]*point[0] + point[1]*point[1] + point[2]*point[2]);
+    if (!std::isfinite(range) || range <= 0.1) return false;
+    double theta = std::atan2(point[1], point[0]);
+    if (theta < 0) theta += 2*kPi;
+    u = int(std::floor(theta*kWidth/(2*kPi))) % kWidth;
+    double phi = std::acos(std::clamp(point[2]/range, -1.0, 1.0));
+    v = std::clamp(int(std::floor(phi*kHeight/kPi)), 0, kHeight-1);
+    return true;
+}
+static Frame make_frame(const double* sensor, int count, const double* rotation,
+                        const double* origin, uint64_t number) {
+    Frame frame;
+    frame.depth.assign(kWidth*kHeight, INFINITY);
+    std::copy(rotation, rotation+9, frame.rotation.begin());
+    std::copy(origin, origin+3, frame.origin.begin());
+    frame.number = number;
+    for (int i = 0; i < count; ++i) {
+        int u, v;
+        double range;
+        if (projection(sensor+3*i, u, v, range)) {
+            float& pixel = frame.depth[v*kWidth+u];
+            pixel = std::min(pixel, float(range));
+        }
+    }
+    return frame;
+}
+static void vote(Cell& cell, const Frame& frame, double radius, int window, bool fill) {
+    double delta[3], sensor[3] = {0,0,0};
+    for (int i = 0; i < 3; ++i) delta[i] = cell.point[i]-frame.origin[i];
+    double distance2 = delta[0]*delta[0]+delta[1]*delta[1]+delta[2]*delta[2];
+    if (distance2 > radius*radius) return;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) sensor[i] += frame.rotation[j*3+i]*delta[j];
+    }
+    int u, v;
+    double range;
+    if (!projection(sensor, u, v, range) || range >= 80) return;
+    float center = frame.depth[v*kWidth+u];
+    if (!std::isfinite(center) && fill) {
+        // Sparse sensors leave empty rows between two beams: use the closest
+        // return of the rows just above and below in the same direction.
+        float above = v > 0 ? frame.depth[(v-1)*kWidth+u] : INFINITY;
+        float below = v+1 < kHeight ? frame.depth[(v+1)*kWidth+u] : INFINITY;
+        center = std::min(above, below);
+    }
+    if (!std::isfinite(center)) return;
+    bool stationary = false, dynamic = false, occluded = false;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int y = v+dy;
+        if (y < 0 || y >= kHeight) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            float depth = frame.depth[y*kWidth+(u+dx+kWidth)%kWidth];
+            if (!std::isfinite(depth) || std::abs(depth-center) >= 1.0) continue;
+            double gap = range-depth;
+            if (std::abs(gap) <= 0.5) stationary = true;
+            else if (gap < -0.5) dynamic = true;
+            else occluded = true;
+        }
+    }
+    if (!cell.votes) cell.votes = std::make_unique<Votes>(window);
+    Votes& votes = *cell.votes;
+    int slot = frame.number % window;
+    double weight = std::clamp((80-range)/70, 0.0, 1.0);
+    votes.frames[slot] = frame.number;
+    votes.stationary[slot] = stationary ? weight : 0;
+    votes.dynamic[slot] = dynamic && !stationary && !occluded ? weight : 0;
+}
+// Decision from the scans still inside the window; 0 when they are not enough.
+static uint8_t window_label(const Cell& cell, const Cache& cache, int* still = nullptr) {
+    if (still) *still = 0;
+    if (!cell.votes) return 0;
+    const Votes& votes = *cell.votes;
+    double dynamic = 0, stationary = 0;
+    int evidence = 0, moving = 0, changes = 0, previous = 0;
+    // Oldest to newest, so that the order of the observations is known.
+    for (uint64_t number = cache.oldest; number <= cache.frame; ++number) {
+        int i = number % cache.window;
+        if (votes.frames[i] != number) continue;
+        if (votes.dynamic[i]+votes.stationary[i] <= 0) continue;
+        dynamic += votes.dynamic[i];
+        stationary += votes.stationary[i];
+        ++evidence;
+        int kind = votes.dynamic[i] > 0 ? 2 : 1;
+        if (kind == 2) ++moving;
+        if (previous && kind != previous) ++changes;
+        previous = kind;
+    }
+    if (still) *still = evidence-moving;
+    if (evidence < 3 || dynamic+stationary <= 0) return 0;
+    if (dynamic/(dynamic+stationary) <= cache.ratio) return 2;
+    if (cache.filter) {
+        // An object that arrives or leaves changes the evidence once or twice
+        // (free → occupied → free). Leaves and grass are hit or crossed at
+        // random from one scan to the next: the evidence keeps alternating.
+        if (moving < 2 || changes > 2+evidence/8) return 2;
+    }
+    return 3;
+}
+// The window decides while it has evidence. Once the cell has left the window,
+// the map keeps its last decision: the final label never needs the whole history.
+static void refresh(Cell& cell, const Cache& cache) {
+    if (cell.ground) { cell.label = 1; cell.raw = 0; return; }
+    int still = 0;
+    uint8_t label = window_label(cell, cache, &still);
+    cell.raw = label;
+    cell.still = uint16_t(still);
+    if (label) cell.latched = label;
+    cell.label = label || !cache.latch ? label : cell.latched;
+}
+static Cell* find_cell(Cache& cache, const Key& key) {
+    double size = cache.prediction_voxel;
+    double centre[3] = {(key.x+.5)*size, (key.y+.5)*size, (key.z+.5)*size};
+    auto tile = cache.tiles.find(voxel_key(centre, kTileM));
+    if (tile == cache.tiles.end()) return nullptr;
+    auto cell = tile->second.cells.find(key);
+    return cell == tile->second.cells.end() ? nullptr : &cell->second;
+}
+// A moving object is a compact group of cells. A cell found moving on its own is
+// noise; a neighbour of several moving cells that was never seen in place for
+// long (top of a pedestrian against the sky, feet) belongs to the same object.
+static void spatial_pass(Cache& cache, const std::vector<Tile*>& tiles) {
+    std::vector<Cell*> moving, grown;
+    for (Tile* tile : tiles) for (Cell* cell : tile->active) if (cell->raw == 3) moving.push_back(cell);
+    for (Cell* cell : moving) {
+        int companions = 0;
+        for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) for (int dz=-1; dz<=1; ++dz) {
+            if (!dx && !dy && !dz) continue;
+            Cell* other = find_cell(cache, {cell->key.x+dx, cell->key.y+dy, cell->key.z+dz});
+            if (!other || other->ground) continue;
+            if (other->raw == 3) { ++companions; continue; }
+            if (other->seen < cache.oldest || (other->raw == 2 && other->still > 8)) continue;
+            if (other->support_frame != cache.frame) { other->support_frame = cache.frame; other->support = 0; grown.push_back(other); }
+            ++other->support;
+        }
+        if (!companions) cell->label = cell->latched = 2;
+    }
+    for (Cell* cell : grown) if (cell->support >= 2) cell->label = cell->latched = 3;
+}
+
+extern "C" void* cache_create(double voxel, double radius, double ratio, double prediction,
+                              int window, double seconds, int latch, int filter,
+                              double elevation_cell, int refine, double clearance) {
+    return new Cache(voxel, radius, ratio, prediction, window, seconds, latch != 0, filter != 0,
+                     elevation_cell, refine != 0, clearance);
+}
+
+// Per-scan ground correction against the fused terrain of the previous scans.
+// - promote: a point lying on a well-established terrain is ground, unless its
+//   column holds an object body in this scan (feet, wheels, wall base);
+// - demote: a "ground" point standing clearly above that terrain (bush top,
+//   car roof reached by slope following) is not.
+constexpr float kPromote = 0.08f, kDemote = 0.50f, kBodyLow = 0.25f, kBodyHigh = 2.2f;
+constexpr float kKnownWeight = 4.0f, kMaxWeight = 25.0f;
+static void refine_ground(Cache& cache, const double* points, int count, std::vector<uint8_t>& ground) {
+    std::vector<int64_t> keys(count);
+    std::vector<float> terrain(count, NAN);
+    std::unordered_set<int64_t> body;
+    for (int i = 0; i < count; ++i) {
+        const double* p = points+3*i;
+        keys[i] = column_key(p[0], p[1], cache.elevation_cell);
+        auto found = cache.elevation.find(keys[i]);
+        if (found == cache.elevation.end() || found->second.weight < kKnownWeight) continue;
+        terrain[i] = found->second.ground;
+        float above = float(p[2])-terrain[i];
+        if (!ground[i] && above > kBodyLow && above < kBodyHigh) body.insert(keys[i]);
+    }
+    cache.promoted = cache.demoted = 0;
+    for (int i = 0; i < count; ++i) {
+        if (std::isnan(terrain[i])) continue;
+        float above = float(points[3*i+2])-terrain[i];
+        if (ground[i] && above > kDemote) { ground[i] = 0; ++cache.demoted; }
+        else if (!ground[i] && std::abs(above) <= kPromote && !body.count(keys[i])) { ground[i] = 1; ++cache.promoted; }
+    }
+}
+// Terrain height under a column: its own fused ground, else the mean of the known
+// ground within three cells (the foot of a wall or a trunk hides its own ground).
+static float local_ground(const Cache& cache, int64_t key) {
+    auto own = cache.elevation.find(key);
+    if (own != cache.elevation.end() && own->second.weight >= 1) return own->second.ground;
+    int cx = int32_t(key >> 32), cy = int32_t(key & 0xffffffffLL);
+    double sum = 0;
+    int n = 0;
+    for (int dx = -3; dx <= 3; ++dx) for (int dy = -3; dy <= 3; ++dy) {
+        auto found = cache.elevation.find((int64_t(cx+dx) << 32) ^ (int64_t(cy+dy) & 0xffffffffLL));
+        if (found == cache.elevation.end() || found->second.weight < 1) continue;
+        sum += found->second.ground;
+        ++n;
+    }
+    return n ? float(sum/n) : NAN;
+}
+// Obstacle evidence of a column, for the traversability map. A scan that finds
+// returns in the height band of a robot body raises it; a scan that only finds
+// ground there lowers it, so the trace of something that moved away fades in a
+// few scans. Motion labels are deliberately ignored: a trunk wrongly called
+// dynamic must still stop a robot.
+constexpr int kObstacleMax = 8;
+constexpr float kBodyFloor = 0.20f;
+// Within kBlindM ground returns cannot clear a column (the LiDAR does not see the
+// ground there): being seen through once is enough. Farther away rays also pass
+// through foliage, and a tree must not blink in and out: a column is only cleared
+// when nothing has been found there for kQuietScans scans.
+constexpr double kSeeThroughM = 30.0, kBlindM = 3.0;
+constexpr uint64_t kQuietScans = 4;
+// True when the scan has returns clearly behind `point` (world frame) in its
+// direction, and none at its range: nothing stands there any more.
+static bool seen_through(const Frame& frame, const double* point) {
+    double delta[3], sensor[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) delta[i] = point[i]-frame.origin[i];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) sensor[i] += frame.rotation[j*3+i]*delta[j];
+    int u, v;
+    double range;
+    if (!projection(sensor, u, v, range)) return false;
+    bool beyond = false;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int y = v+dy;
+        if (y < 0 || y >= kHeight) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            float depth = frame.depth[y*kWidth+(u+dx+kWidth)%kWidth];
+            if (!std::isfinite(depth)) continue;
+            if (depth < range+0.6) return false;   // something at, or in front of, that place
+            beyond = true;
+        }
+    }
+    return beyond;
+}
+static void update_elevation(Cache& cache, const double* points, int count, const uint8_t* ground,
+                             const uint8_t* labels, const double* origin, const Frame& frame) {
+    float now = float(frame.stamp);
+    struct Sum { double z = 0; int n = 0; float top = NAN; int body = 0; double body_z = 0; float base = NAN; bool based = false; };
+    std::unordered_map<int64_t, Sum> scan;
+    std::vector<int64_t> keys(count);
+    for (int i = 0; i < count; ++i) {
+        const double* p = points+3*i;
+        keys[i] = column_key(p[0], p[1], cache.elevation_cell);
+        Sum& sum = scan[keys[i]];
+        if (ground[i]) { sum.z += p[2]; ++sum.n; }
+        else if (labels[i] == 2 && (std::isnan(sum.top) || p[2] > sum.top)) sum.top = float(p[2]);
+    }
+    for (const auto& entry : scan) {
+        Elevation& cell = cache.elevation[entry.first];
+        const Sum& sum = entry.second;
+        if (sum.n) {
+            float mean = float(sum.z/sum.n);
+            cell.weight = std::min(cell.weight+1, kMaxWeight);
+            cell.ground = std::isnan(cell.ground) ? mean : cell.ground+(mean-cell.ground)/cell.weight;
+        }
+        if (!std::isnan(sum.top) && (std::isnan(cell.top) || sum.top > cell.top)) cell.top = sum.top;
+        cell.seen = cache.frame;
+        cell.stamp = now;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (ground[i]) continue;
+        Sum& sum = scan[keys[i]];
+        if (!sum.based) { sum.base = local_ground(cache, keys[i]); sum.based = true; }
+        float z = float(points[3*i+2]);
+        // Without any ground nearby, what lies below the sensor's own height counts.
+        bool body = std::isnan(sum.base) ? z < origin[2]+0.3
+                                         : z-sum.base > kBodyFloor && z-sum.base < cache.clearance;
+        if (body) { ++sum.body; sum.body_z += z; }
+    }
+    for (const auto& entry : scan) {
+        Elevation& cell = cache.elevation[entry.first];
+        const Sum& sum = entry.second;
+        int change = sum.body >= 2 ? 3 : sum.body == 1 ? 1 : sum.n ? -1 : 0;
+        cell.obstacle = int8_t(std::clamp(int(cell.obstacle)+change, 0, kObstacleMax));
+        if (sum.body) {
+            float mean = float(sum.body_z/sum.body);
+            cell.body = std::isnan(cell.body) ? mean : 0.7f*cell.body+0.3f*mean;
+            cell.hit = cache.frame;
+        }
+    }
+    // Seen through: the ground under what passed close to the robot is inside the
+    // LiDAR's blind disc and never comes back as a ground return. An obstacle
+    // without any return in this scan fades when a ray crosses its place and
+    // lands clearly farther.
+    double size = cache.elevation_cell;
+    int reach = int(kSeeThroughM/size);
+    int cx = int(std::floor(origin[0]/size)), cy = int(std::floor(origin[1]/size));
+    for (int dx = -reach; dx <= reach; ++dx) for (int dy = -reach; dy <= reach; ++dy) {
+        int64_t key = (int64_t(cx+dx) << 32) ^ (int64_t(cy+dy) & 0xffffffffLL);
+        auto found = cache.elevation.find(key);
+        if (found == cache.elevation.end() || found->second.obstacle <= 0 || std::isnan(found->second.body)) continue;
+        auto touched = scan.find(key);
+        if (touched != scan.end() && touched->second.body) continue;
+        bool blind = (dx*dx+dy*dy)*size*size < kBlindM*kBlindM;
+        if (!blind && cache.frame-found->second.hit < kQuietScans) continue;
+        double point[3] = {(cx+dx+.5)*size, (cy+dy+.5)*size, found->second.body};
+        if (seen_through(frame, point)) {
+            found->second.obstacle = int8_t(std::max(0, found->second.obstacle-2));
+            found->second.stamp = now;
+        }
+    }
+}
+extern "C" void cache_destroy(void* handle) { delete static_cast<Cache*>(handle); }
+
+extern "C" void cache_update(void* handle, const double* points, const double* sensor,
+                              const uint8_t* input_ground, int count, const double* rotation,
+                              const double* origin, double stamp, uint8_t* labels,
+                              uint64_t* metrics) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    std::vector<uint8_t> ground(input_ground, input_ground+count);
+    if (cache.refine) refine_ground(cache, points, count, ground);
+    Frame frame = make_frame(sensor, count, rotation, origin, ++cache.frame);
+    frame.stamp = stamp;
+    cache.evaluated = 0;
+    cache.active_tiles = 0;
+    // Slide the window: forget the scans older than `seconds`, and keep at most
+    // `window` scans including this one so that each owns a distinct vote slot.
+    while (!cache.history.empty() && (int(cache.history.size()) >= cache.window
+            || cache.history.front().stamp < stamp-cache.seconds
+            || cache.history.front().stamp > stamp)) {
+        cache.history.pop_front();
+    }
+    cache.oldest = cache.history.empty() ? cache.frame : cache.history.front().number;
+    while (!cache.active_batches.empty() && cache.active_batches.front().frame < cache.oldest) {
+        for (const auto& entry : cache.active_batches.front().touched) {
+            Cell& cell = *entry.second;
+            if (cell.seen < cache.oldest) {
+                refresh(cell, cache);
+                entry.first->active.erase(&cell);
+            }
+        }
+        cache.active_batches.pop_front();
+    }
+    ActiveBatch touched{cache.frame,{}};
+    // Query only nearby hash tiles. Distant map tiles are never scanned for prediction.
+    Key low = {int(std::floor((origin[0]-cache.radius)/kTileM)),
+               int(std::floor((origin[1]-cache.radius)/kTileM)),
+               int(std::floor((origin[2]-cache.radius)/kTileM))};
+    Key high = {int(std::floor((origin[0]+cache.radius)/kTileM)),
+                int(std::floor((origin[1]+cache.radius)/kTileM)),
+                int(std::floor((origin[2]+cache.radius)/kTileM))};
+    std::vector<Tile*> selected;
+    for (int x=low.x; x<=high.x; ++x) for (int y=low.y; y<=high.y; ++y) {
+        for (int z=low.z; z<=high.z; ++z) {
+            auto tile = cache.tiles.find({x,y,z});
+            if (tile != cache.tiles.end() && !tile->second.active.empty()) selected.push_back(&tile->second);
+        }
+    }
+    cache.active_tiles = selected.size();
+    size_t evaluated = 0;
+    #pragma omp parallel for num_threads(4) schedule(dynamic,1) reduction(+:evaluated)
+    for (int i=0; i<int(selected.size()); ++i) {
+        for (Cell* cell : selected[i]->active) {
+            vote(*cell, frame, cache.radius, cache.window, cache.filter);
+            refresh(*cell, cache);
+            ++evaluated;
+        }
+    }
+    cache.evaluated = evaluated;
+    // Geometry is kept at fine resolution; only the coarser prediction cell
+    // carries temporal votes. Every scan point gets the cached prediction.
+    std::vector<Cell*> owner(count);
+    std::vector<uint8_t> on_ground(count);
+    for (int i=0; i<count; ++i) {
+        const double* point = points+3*i;
+        Tile& tile = cache.tiles[voxel_key(point, kTileM)];
+        Key prediction_key = voxel_key(point, cache.prediction_voxel);
+        auto existing = tile.cells.find(prediction_key);
+        if (existing == tile.cells.end()) {
+            Cell cell;
+            cell.key = prediction_key;
+            for (int j=0; j<3; ++j) cell.point[j] = point[j];
+            existing = tile.cells.emplace(prediction_key, std::move(cell)).first;
+            ++cache.cells;
+        }
+        Cell& cell = existing->second;
+        bool newly_visible = cell.seen < cache.oldest;
+        if ((cell.ground || newly_visible) && !ground[i]) {
+            cell.ground = false;
+            // The first non-ground observation is the physical reference for
+            // this prediction cell, independent from its ground geometry.
+            for (int j=0; j<3; ++j) cell.point[j] = point[j];
+            for (const Frame& previous : cache.history) vote(cell, previous, cache.radius, cache.window, cache.filter);
+            vote(cell, frame, cache.radius, cache.window, cache.filter);
+        }
+        Key key = voxel_key(point, cache.voxel);
+        auto sample = std::find_if(cell.samples.begin(), cell.samples.end(),
+                                  [&](const MapSample& item) { return item.key == key; });
+        bool is_ground = ground[i];
+        if (sample == cell.samples.end()) {
+            MapSample item{key, {float(point[0]),float(point[1]),float(point[2])}, is_ground,
+                           int8_t(is_ground ? 1 : -1)};
+            cell.samples.push_back(item);
+            ++cache.size;
+        } else {
+            observe(*sample, is_ground);
+            is_ground = sample->ground;
+        }
+        if (!cell.ground) {
+            bool activated = tile.active.insert(&cell).second;
+            if (activated || cell.seen != cache.frame) touched.touched.push_back({&tile,&cell});
+        }
+        cell.seen = cache.frame;
+        refresh(cell, cache);
+        owner[i] = &cell;
+        on_ground[i] = is_ground;
+    }
+    if (cache.filter) {
+        std::vector<Tile*> nearby;
+        for (int x=low.x; x<=high.x; ++x) for (int y=low.y; y<=high.y; ++y) {
+            for (int z=low.z; z<=high.z; ++z) {
+                auto tile = cache.tiles.find({x,y,z});
+                if (tile != cache.tiles.end() && !tile->second.active.empty()) nearby.push_back(&tile->second);
+            }
+        }
+        spatial_pass(cache, nearby);
+    }
+    for (int i=0; i<count; ++i) labels[i] = on_ground[i] ? 1 : owner[i]->label;
+    update_elevation(cache, points, count, on_ground.data(), labels, origin, frame);
+    cache.active_batches.push_back(std::move(touched));
+    cache.history.push_back(std::move(frame));
+    metrics[6] = cache.history.size();
+    metrics[7] = uint64_t(std::max(0.0, stamp-cache.history.front().stamp)*1000);
+    metrics[0] = cache.size;
+    metrics[1] = cache.evaluated;
+    metrics[2] = cache.active_tiles;
+    metrics[3] = cache.frame;
+    metrics[4] = cache.tiles.size();
+    metrics[5] = cache.cells;
+    metrics[8] = cache.promoted;
+    metrics[9] = cache.demoted;
+    metrics[10] = cache.elevation.size();
+}
+
+// Elevation map rows: column x index, y index, ground height, top of static objects
+// (NaN when unknown).
+extern "C" size_t elevation_size(void* handle) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    return cache.elevation.size();
+}
+// Mean fused ground height within `radius` of each (x, y); NaN when no ground is known.
+extern "C" void elevation_ground(void* handle, const double* xy, int count, double radius, float* output) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    double size = cache.elevation_cell;
+    int reach = int(std::ceil(radius/size));
+    for (int i = 0; i < count; ++i) {
+        int cx = int(std::floor(xy[2*i]/size)), cy = int(std::floor(xy[2*i+1]/size));
+        double sum = 0;
+        int n = 0;
+        for (int dx = -reach; dx <= reach; ++dx) for (int dy = -reach; dy <= reach; ++dy) {
+            auto found = cache.elevation.find((int64_t(cx+dx) << 32) ^ (int64_t(cy+dy) & 0xffffffffLL));
+            if (found == cache.elevation.end() || found->second.weight < 2 || std::isnan(found->second.ground)) continue;
+            sum += found->second.ground;
+            ++n;
+        }
+        output[i] = n ? float(sum/n) : NAN;
+    }
+}
+extern "C" size_t elevation_snapshot(void* handle, float* output, size_t capacity) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    size_t index = 0;
+    for (const auto& entry : cache.elevation) {
+        if (index >= capacity) break;
+        float* row = output+4*index++;
+        row[0] = float(int32_t(entry.first >> 32));
+        row[1] = float(int32_t(entry.first & 0xffffffffLL));
+        row[2] = entry.second.ground;
+        row[3] = entry.second.top;
+    }
+    return index;
+}
+
+extern "C" size_t cache_size(void* handle) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    return cache.size;
+}
+extern "C" size_t cache_snapshot(void* handle, float* output, size_t capacity,
+                                 uint64_t* counts) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    size_t index = 0;
+    std::fill(counts, counts+4, 0);
+    for (const auto& tile : cache.tiles) for (const auto& pair : tile.second.cells) {
+        const Cell& cell = pair.second;
+        uint8_t prediction = cell.ground ? 1 : cell.label;
+        // A second opinion from the elevation map: where the ground is well known
+        // and no obstacle evidence is left, what was recorded at body height is
+        // the trace of something that has gone, whatever the votes concluded
+        // (a car that waited, the edge of a pedestrian, a path walked every lap).
+        float clear_above = NAN, clear_below = NAN;
+        if (!cell.ground && prediction != 3) {
+            auto column = cache.elevation.find(column_key(cell.point[0], cell.point[1], cache.elevation_cell));
+            if (column != cache.elevation.end() && column->second.obstacle == 0 && column->second.weight >= 6) {
+                clear_above = column->second.ground+0.05f;      // wheels and feet included
+                clear_below = column->second.ground+float(cache.clearance);
+            }
+        }
+        for (const MapSample& sample : cell.samples) {
+            if (index >= capacity) return index;
+            uint8_t label = sample.ground ? 1 : prediction;
+            if (label != 1 && sample.point[2] > clear_above && sample.point[2] < clear_below) label = 3;
+            for (int k=0; k<3; ++k) output[4*index+k] = sample.point[k];
+            output[4*index+3] = label;
+            ++counts[label];
+            ++index;
+        }
+    }
+    return index;
+}
+
+// Restore geometry only. Historical motion labels without their observations
+// are intentionally unknown until the live cache receives fresh evidence.
+extern "C" void cache_import(void* handle, const float* points, size_t count) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    for (size_t i=0; i<count; ++i) {
+        double point[3] = {points[4*i],points[4*i+1],points[4*i+2]};
+        Tile& tile = cache.tiles[voxel_key(point, kTileM)];
+        Key coarse = voxel_key(point, cache.prediction_voxel);
+        auto existing = tile.cells.find(coarse);
+        if (existing == tile.cells.end()) {
+            Cell cell;
+            cell.key = coarse;
+            for (int j=0; j<3; ++j) cell.point[j] = point[j];
+            existing = tile.cells.emplace(coarse, std::move(cell)).first;
+            ++cache.cells;
+        }
+        Cell& cell = existing->second;
+        bool ground = points[4*i+3] == 1;
+        if (cell.ground && !ground) {
+            cell.ground = false;
+            for (int j=0; j<3; ++j) cell.point[j] = point[j];
+        }
+        Key fine = voxel_key(point, cache.voxel);
+        auto sample = std::find_if(cell.samples.begin(),cell.samples.end(),
+                                  [&](const MapSample& item){return item.key == fine;});
+        if (sample == cell.samples.end()) {
+            cell.samples.push_back({fine,{float(point[0]),float(point[1]),float(point[2])},ground,
+                                    int8_t(ground ? 1 : -1)});
+            ++cache.size;
+        }
+    }
+}
+
+// Traversability inputs, seven floats per column: x index, y index, ground height
+// (NaN when unknown), ground observations, obstacle evidence (0..8), top, and the
+// sensor time of the last look at the column.
+extern "C" size_t elevation_columns(void* handle, float* output, size_t capacity) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    size_t index = 0;
+    for (const auto& entry : cache.elevation) {
+        if (index >= capacity) break;
+        float* row = output+7*index++;
+        row[0] = float(int32_t(entry.first >> 32));
+        row[1] = float(int32_t(entry.first & 0xffffffffLL));
+        row[2] = entry.second.ground;
+        row[3] = entry.second.weight;
+        row[4] = float(entry.second.obstacle);
+        row[5] = entry.second.top;
+        row[6] = entry.second.stamp;
+    }
+    return index;
+}
+
+// Shortest paths on a cost grid (8-connected), for the exploration planner.
+// cost[i] > 0 multiplies the length of the steps through cell i; anything else
+// (0, negative, NaN, inf) is impassable. A diagonal step needs both of its side
+// cells free: no cutting corners around an obstacle. dist is inf where unreachable.
+extern "C" void grid_dijkstra(const float* cost, int height, int width, int start,
+                              float* dist, int32_t* parent) {
+    int size = height*width;
+    std::fill(dist, dist+size, INFINITY);
+    std::fill(parent, parent+size, -1);
+    auto open = [&](int i) { return cost[i] > 0 && std::isfinite(cost[i]); };
+    if (start < 0 || start >= size) return;
+    using Item = std::pair<float, int>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+    dist[start] = 0;
+    queue.push({0, start});
+    const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1}, dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    while (!queue.empty()) {
+        auto [d, i] = queue.top();
+        queue.pop();
+        if (d > dist[i]) continue;
+        int x = i % width, y = i / width;
+        float here = open(i) ? cost[i] : 1.0f;   // the start may sit on a blocked cell
+        for (int k = 0; k < 8; ++k) {
+            int nx = x+dx[k], ny = y+dy[k];
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+            int j = ny*width+nx;
+            if (!open(j)) continue;
+            if (k >= 4 && (!open(y*width+nx) || !open(ny*width+x))) continue;
+            float step = (k >= 4 ? 1.41421356f : 1.0f)*0.5f*(here+cost[j]);
+            if (d+step < dist[j]) { dist[j] = d+step; parent[j] = i; queue.push({d+step, j}); }
+        }
+    }
+}
+
+// Does a scan agree with the map it is about to join? Read-only.
+//   out[0] ground points in columns whose ground is well established,
+//   out[1] those more than 25 cm off that ground (vertical disagreement);
+//   out[2] body-height returns in columns the map knows (as obstacle or as ground),
+//   out[3] those standing on clear ground with no known obstacle within a cell
+//          (horizontal disagreement: a wall where there was none).
+// A robot whose frame has jumped (simulator reset, odometry restarted) scores
+// high; inserting its scans would stack a shifted copy of the world.
+extern "C" void cache_check(void* handle, const double* points, const uint8_t* ground, int count,
+                            uint64_t* out) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    std::fill(out, out+4, 0);
+    double size = cache.elevation_cell;
+    for (int i = 0; i < count; ++i) {
+        const double* p = points+3*i;
+        int cx = int(std::floor(p[0]/size)), cy = int(std::floor(p[1]/size));
+        auto found = cache.elevation.find((int64_t(cx) << 32) ^ (int64_t(cy) & 0xffffffffLL));
+        if (found == cache.elevation.end()) continue;
+        const Elevation& cell = found->second;
+        if (ground[i]) {
+            if (cell.weight < 6) continue;
+            ++out[0];
+            if (std::abs(float(p[2])-cell.ground) > 0.25f) ++out[1];
+            continue;
+        }
+        if (cell.obstacle > 0) { ++out[2]; continue; }
+        float above = float(p[2])-cell.ground;
+        if (cell.weight < 6 || above <= 0.25f || above >= cache.clearance) continue;
+        ++out[2];
+        bool near = false;
+        for (int dx = -1; dx <= 1 && !near; ++dx) for (int dy = -1; dy <= 1 && !near; ++dy) {
+            auto other = cache.elevation.find((int64_t(cx+dx) << 32) ^ (int64_t(cy+dy) & 0xffffffffLL));
+            near = other != cache.elevation.end() && other->second.obstacle > 0;
+        }
+        if (!near) ++out[3];
+    }
+}
+
+// Columns of another frame brought into this cache (a map moved after its robot
+// was realigned): metric x, y, ground, weight, obstacle evidence, top, stamp.
+extern "C" void elevation_import(void* handle, const float* rows, size_t count) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    for (size_t i = 0; i < count; ++i) {
+        const float* row = rows+7*i;
+        Elevation& cell = cache.elevation[column_key(row[0], row[1], cache.elevation_cell)];
+        cell.stamp = std::max(cell.stamp, row[6]);
+        if (!std::isnan(row[2]) && row[3] > cell.weight) { cell.ground = row[2]; cell.weight = row[3]; }
+        cell.obstacle = int8_t(std::max(int(cell.obstacle), int(row[4])));
+        if (!std::isnan(row[5]) && (std::isnan(cell.top) || row[5] > cell.top)) cell.top = row[5];
+        if (cell.obstacle > 0 && std::isnan(cell.body) && !std::isnan(row[5])) cell.body = row[5];
+    }
+}
+
+// Another robot has looked at these columns (x index, y index) more recently and
+// found them clear: drop the obstacle evidence kept here, as of `stamp`.
+extern "C" void elevation_clear(void* handle, const int32_t* cells, size_t count, float stamp) {
+    Cache& cache = *static_cast<Cache*>(handle);
+    std::lock_guard<std::mutex> guard(cache.mutex);
+    for (size_t i = 0; i < count; ++i) {
+        auto found = cache.elevation.find((int64_t(cells[2*i]) << 32) ^ (int64_t(cells[2*i+1]) & 0xffffffffLL));
+        if (found == cache.elevation.end() || found->second.stamp >= stamp) continue;
+        found->second.obstacle = 0;
+        found->second.stamp = stamp;
+    }
+}

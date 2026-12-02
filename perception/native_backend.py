@@ -1,0 +1,195 @@
+"""Typed interface to the local C++ angular kernel and spatial vote cache."""
+import ctypes
+from pathlib import Path
+import time
+import numpy as np
+
+LIB = ctypes.CDLL(str(Path(__file__).with_name('native.so')))
+DOUBLE = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
+INT64 = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
+UINT64 = np.ctypeslib.ndpointer(dtype=np.uint64, flags='C_CONTIGUOUS')
+UINT8 = np.ctypeslib.ndpointer(dtype=np.uint8, flags='C_CONTIGUOUS')
+FLOAT = np.ctypeslib.ndpointer(dtype=np.float32, flags='C_CONTIGUOUS')
+LIB.angular_votes.argtypes = [DOUBLE, INT64, ctypes.c_int, INT64, ctypes.c_int,
+                              ctypes.c_double, UINT8]
+LIB.angular_votes.restype = None
+LIB.cache_create.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                             ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_double, ctypes.c_int, ctypes.c_double]
+LIB.cache_create.restype = ctypes.c_void_p
+LIB.cache_destroy.argtypes = [ctypes.c_void_p]
+LIB.cache_destroy.restype = None
+LIB.cache_update.argtypes = [ctypes.c_void_p, DOUBLE, DOUBLE, UINT8, ctypes.c_int,
+                             DOUBLE, DOUBLE, ctypes.c_double, UINT8, UINT64]
+LIB.cache_update.restype = None
+LIB.cache_size.argtypes = [ctypes.c_void_p]
+LIB.cache_size.restype = ctypes.c_size_t
+LIB.cache_snapshot.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t, UINT64]
+LIB.cache_snapshot.restype = ctypes.c_size_t
+LIB.cache_import.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
+LIB.cache_import.restype = None
+LIB.elevation_size.argtypes = [ctypes.c_void_p]
+LIB.elevation_size.restype = ctypes.c_size_t
+LIB.elevation_snapshot.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
+LIB.elevation_snapshot.restype = ctypes.c_size_t
+LIB.elevation_columns.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
+LIB.elevation_columns.restype = ctypes.c_size_t
+INT32 = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
+LIB.grid_dijkstra.argtypes = [FLOAT, ctypes.c_int, ctypes.c_int, ctypes.c_int, FLOAT, INT32]
+LIB.grid_dijkstra.restype = None
+LIB.cache_check.argtypes = [ctypes.c_void_p, DOUBLE, UINT8, ctypes.c_int, UINT64]
+LIB.cache_check.restype = None
+LIB.elevation_import.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
+LIB.elevation_import.restype = None
+LIB.elevation_clear.argtypes = [ctypes.c_void_p, np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS'),
+                                ctypes.c_size_t, ctypes.c_float]
+LIB.elevation_clear.restype = None
+LIB.elevation_ground.argtypes = [ctypes.c_void_p, DOUBLE, ctypes.c_int, ctypes.c_double, FLOAT]
+LIB.elevation_ground.restype = None
+
+
+def dijkstra(cost, start):
+    """Shortest paths over a 2D cost grid from `start` (row, column).
+
+    cost > 0 multiplies the step length; other values are impassable.
+    Returns (distance in cells, parent flat index or -1)."""
+    cost = np.ascontiguousarray(cost, dtype=np.float32)
+    height, width = cost.shape
+    dist = np.empty(cost.shape, dtype=np.float32)
+    parent = np.empty(cost.shape, dtype=np.int32)
+    LIB.grid_dijkstra(cost, height, width, int(start[0])*width+int(start[1]), dist, parent)
+    return dist, parent
+
+
+def angular_kernel(points, order, starts, sine):
+    output = np.empty(len(order), dtype=np.uint8)
+    LIB.angular_votes(np.ascontiguousarray(points, dtype=np.float64),
+        np.ascontiguousarray(order, dtype=np.int64), len(order),
+        np.ascontiguousarray(starts, dtype=np.int64), len(starts), sine, output)
+    return output.astype(bool)
+
+
+class SpatialCache:
+    def __init__(self, config):
+        self.radius = config.get('cache_radius_m', 30.0)
+        self.voxel = config.get('voxel_m', 0.05)
+        self.threshold = config.get('dynamic_ratio', 0.25)
+        self.prediction_voxel = config.get('prediction_voxel_m', 0.2)
+        # Sliding window of the dynamic prediction: the scans of the last
+        # `history_seconds`, capped at `history_max_scans` (memory per cell).
+        self.history_seconds = float(config.get('history_seconds', 10.0))
+        self.window = int(config.get('history_max_scans', 120))
+        self.latch = bool(config.get('latch_labels', True))
+        # Evidence that keeps alternating (leaves, grass) is not motion.
+        self.filter = bool(config.get('motion_filter', True))
+        # 2.5D elevation map, also used as the ground prior of the next scans.
+        self.elevation_cell = float(config.get('elevation_cell_m', 0.25))
+        self.refine = bool(config.get('ground_refine', True))
+        # Height a robot needs to pass: lower returns are obstacles, higher ones (a canopy) are not.
+        self.clearance = float(config.get('robot_clearance_m', 1.3))
+        if not (0 < self.voxel <= self.prediction_voxel <= 1 and 0 < self.radius <= 80):
+            raise ValueError('Invalid cache voxel or radius')
+        if not (3 <= self.window <= 600 and self.history_seconds > 0):
+            raise ValueError('Invalid sliding window')
+        if not 0.05 <= self.elevation_cell <= 2:
+            raise ValueError('Invalid elevation cell')
+        self.scans = 0
+        self.handle = LIB.cache_create(self.voxel, self.radius, self.threshold, self.prediction_voxel,
+                                       self.window, self.history_seconds, int(self.latch),
+                                       int(self.filter), self.elevation_cell, int(self.refine),
+                                       self.clearance)
+
+    def alive(self):
+        if not self.handle:
+            raise RuntimeError('This map has been closed')
+
+    def close(self):
+        if self.handle:
+            LIB.cache_destroy(self.handle)
+            self.handle = None
+
+    def update(self, points, sensor, ground, rotation, origin, stamp=None):
+        self.alive()
+        started = time.monotonic()
+        labels = np.empty(len(points), dtype=np.uint8)
+        metrics = np.zeros(12, dtype=np.uint64)
+        self.scans += 1
+        if stamp is None:  # untimed callers: a nominal 10 Hz sensor
+            stamp = self.scans*0.1
+        LIB.cache_update(self.handle, np.ascontiguousarray(points, dtype=np.float64),
+            np.ascontiguousarray(sensor, dtype=np.float64),
+            np.ascontiguousarray(ground, dtype=np.uint8), len(points),
+            np.ascontiguousarray(rotation, dtype=np.float64),
+            np.ascontiguousarray(origin, dtype=np.float64), float(stamp), labels, metrics)
+        return labels, dict(map_points=int(metrics[0]), evaluated_points=int(metrics[1]),
+            active_tiles=int(metrics[2]), frame=int(metrics[3]), total_tiles=int(metrics[4]), prediction_cells=int(metrics[5]),
+            window_scans=int(metrics[6]), window_s=round(int(metrics[7])/1000, 2),
+            ground_promoted=int(metrics[8]), ground_demoted=int(metrics[9]),
+            elevation_cells=int(metrics[10]),
+            cache_ms=round((time.monotonic()-started)*1000, 2))
+
+    def check(self, points, ground):
+        """How much a scan contradicts the established map, before it is inserted:
+        (ground points in well-known columns, those off the fused ground by more
+        than 25 cm, body-height returns there, those where nothing ever stood)."""
+        self.alive()
+        counts = np.zeros(4, dtype=np.uint64)
+        LIB.cache_check(self.handle, np.ascontiguousarray(points, dtype=np.float64),
+                        np.ascontiguousarray(ground, dtype=np.uint8), len(points), counts)
+        return [int(value) for value in counts]
+
+    def import_columns(self, rows):
+        """Elevation columns (metric x, y, ground, weight, obstacle, top, stamp) from a moved map."""
+        self.alive()
+        rows = np.ascontiguousarray(rows, dtype=np.float32)
+        LIB.elevation_import(self.handle, rows, len(rows))
+
+    def clear_columns(self, cells, stamp):
+        """Columns (N×2 integer x, y) that another robot saw clear at `stamp`."""
+        self.alive()
+        cells = np.ascontiguousarray(cells, dtype=np.int32)
+        if len(cells):
+            LIB.elevation_clear(self.handle, cells, len(cells), float(stamp))
+
+    def restore(self, data):
+        self.alive()
+        data = np.ascontiguousarray(data, dtype=np.float32)
+        LIB.cache_import(self.handle, data, len(data))
+
+    def snapshot(self):
+        self.alive()
+        # Only the single owner worker mutates this cache; snapshot requests are
+        # serialized with updates by a Python lock in RobotWorker.
+        capacity = LIB.cache_size(self.handle)
+        output = np.empty((capacity, 4), dtype=np.float32)
+        counts = np.zeros(4, dtype=np.uint64)
+        size = LIB.cache_snapshot(self.handle, output, capacity, counts)
+        return output[:size], counts.tolist()
+
+    def ground_at(self, xy, radius=1.0):
+        """Fused terrain height around each (x, y), NaN where no ground is known yet."""
+        self.alive()
+        xy = np.ascontiguousarray(np.asarray(xy, dtype=np.float64).reshape(-1, 2))
+        output = np.full(len(xy), np.nan, dtype=np.float32)
+        if len(xy):
+            LIB.elevation_ground(self.handle, xy, len(xy), radius, output)
+        return output
+
+    def columns(self):
+        """N×7 float32 for the traversability map: column x index, y index, ground
+        height (NaN unknown), ground observations, obstacle evidence (0..8), top,
+        sensor time of the last look at the column."""
+        self.alive()
+        capacity = LIB.elevation_size(self.handle)
+        output = np.empty((capacity, 7), dtype=np.float32)
+        size = LIB.elevation_columns(self.handle, output, capacity)
+        return output[:size]
+
+    def elevation(self):
+        """N×4 float32: column x index, y index, ground height, top of static objects
+        (NaN when unknown). Multiply the indices by `elevation_cell` for metres."""
+        self.alive()
+        capacity = LIB.elevation_size(self.handle)
+        output = np.empty((capacity, 4), dtype=np.float32)
+        size = LIB.elevation_snapshot(self.handle, output, capacity)
+        return output[:size]
