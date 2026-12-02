@@ -70,6 +70,17 @@ balaye. Une zone à explorer qui apparaît (une frontière découverte en chemin
 reprend la priorité. Un carré que le robot n'arrive pas à approcher est laissé
 pour un tour suivant.
 
+**Ordre à la main** (`goto`, un robot choisi puis un clic sur la carte). Le robot
+quitte le partage des zones et des rondes — les autres continuent sans lui — et
+va à la cellule atteignable la plus proche du point demandé : le point lui-même
+s'il est libre, sinon au plus près (au pied d'un mur, au bord de ce qui est
+cartographié, et plus loin à mesure que la carte s'ouvre devant lui). Il s'arrête
+à `goto_tolerance_m` (0,4 m) du point et y reste : l'ordre tient jusqu'à un autre
+point, `release` (il reprend l'exploration, ou s'arrête si la flotte n'explore
+pas), `start` (toute la flotte explore) ou `stop`. S'il ne s'en rapproche plus
+pendant `patience_s`, il s'arrête là où il est. Un ordre vaut que la flotte
+explore ou non, et se planifie tout de suite, sans attendre le cycle suivant.
+
 ## 3. Trajet et conduite
 
 - **Trajet** : Dijkstra sur la carte de coût depuis la cellule du robot (les autres
@@ -92,8 +103,9 @@ Le robot s'arrête de lui-même quand :
 ## 4. Sécurité
 
 - Aucun mouvement sans `"explore": true` et un robot commandable, ni avant
-  `start()` (bouton Explorer). `"autostart": true` — utilisé par la démo seulement —
-  démarre dès que la première carte existe.
+  `start()` (bouton Explorer) ou `goto()` (un point donné à la main, pour ce robot
+  seulement). `"autostart": true` — utilisé par la démo seulement — démarre dès que
+  la première carte existe.
 - Un robot à l'arrêt reçoit des zéros pendant une seconde et demie, puis plus rien :
   le programme ne parle qu'aux robots qu'il conduit, pour laisser la main à un autre
   contrôleur.
@@ -102,7 +114,9 @@ Le robot s'arrête de lui-même quand :
   nourri par la boucle de conduite : si elle se tait plus de 1,5 s ou si le
   programme meurt pendant qu'il conduit, il envoie des vitesses nulles.
 - `radius_m` borne l'exploration et les rondes autour du point de départ, ou de
-  `origin` s'il est donné.
+  `origin` s'il est donné. Il ne borne pas un ordre donné à la main : c'est
+  l'opérateur qui choisit le point, et le robot ne roule de toute façon que sur du
+  terrain connu et libre.
 
 ## Réglages (`"exploration"` dans `robots.json`)
 
@@ -118,7 +132,8 @@ Le robot s'arrête de lui-même quand :
 | `max_slope_deg` | 22 | pente maximale |
 | `zone_m`, `separation_m` | 4 ; 6 | taille des zones, distance entre objectifs |
 | `inspect_radius_m` | 3 | rayon tenu pour inspecté autour du trajet |
-| `patience_s` | 25 | temps sans progrès avant abandon d'une zone |
+| `patience_s` | 25 | temps sans progrès avant abandon d'une zone, ou d'un point donné à la main |
+| `goto_tolerance_m` | 0,4 | distance à laquelle un robot envoyé à la main s'arrête de son point |
 | `recheck_s` | 20 | période de comparaison des cartes entre robots |
 | `autostart` | non | part sans attendre le bouton (démo) |
 

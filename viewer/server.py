@@ -4,7 +4,7 @@ Read-only, except for the robots that robots.json opens to exploration
 (exploration/explore.py).
 
 With `"host": "0.0.0.0"` the site is open to the local network. Only the machine
-that runs it may command (start, stop, reset): the others are spectators, and
+that runs it may command (start, stop, reset, send a robot to a point): the others are spectators, and
 receive lighter clouds (viewer.stream_worker.LIGHT_*) and no camera picture.
 
 Three scenes, switched while running (POST /api/scene): "live", the robots of
@@ -223,10 +223,11 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        """/api/explore {"action": "start" | "stop" | "reset"} and /api/scene {"scene": "live" | "demo" | "camp"}.
+        """/api/explore {"action": "start" | "stop" | "reset"}, {"action": "goto", "robot": id, "x": m, "y": m},
+        {"action": "release", "robot": id} and /api/scene {"scene": "live" | "demo" | "camp"}.
         Only from the machine that runs the viewer."""
         path = self.path.split('?')[0]
-        if path not in ('/api/explore', '/api/scene'):
+        if path not in ('/api/explore', '/api/scene', '/api/semantic'):
             self.send_error(404)
             return
         if not self.local():
@@ -238,15 +239,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = json.loads(self.rfile.read(min(int(self.headers.get('Content-Length', 0)), 4096)) or b'{}')
+            if path == '/api/semantic':
+                worker = WORKERS.get(body['robot'])
+                camera = getattr(getattr(worker, 'source', None), 'camera', None)
+                if camera is None:
+                    self.send_error(404, 'Camera unavailable')
+                    return
+                self.semantic_response(worker, camera, body.get('since'))
+                return
             if path == '/api/scene':
                 name = body.get('scene')
                 if name not in SCENES:
                     raise KeyError(name)
                 action = functools.partial(switch_scene, name)
+            elif body.get('action') in ('goto', 'release'):
+                # One robot sent to a point of the map by hand, or handed back to the fleet.
+                robot = body['robot']
+                if not isinstance(robot, str):
+                    raise ValueError(robot)
+                action = (functools.partial(EXPLORER.release, robot) if body['action'] == 'release'
+                          else functools.partial(EXPLORER.goto, robot, float(body['x']), float(body['y'])))
             else:
                 explorer = EXPLORER
                 action = {'start': explorer.start, 'stop': explorer.stop, 'reset': explorer.reset}[body.get('action')]
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             self.send_error(400)
             return
         done = bool(action())
@@ -257,6 +273,29 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def semantic_response(self, worker, camera, since):
+        # UTF-8 metadata (palette and indexed PNG), followed by XYZ + class ID float32 rows.
+        epoch = worker.epoch
+        try:
+            meta, cloud = camera.semantic_result(since)
+        except Exception as error:
+            meta, cloud = dict(status=f'Segmentation indisponible · {error}'), b''
+        if WORKERS.get(worker.config['id']) is not worker or worker.epoch != epoch:
+            meta, cloud = dict(status='Carte réinitialisée…', reset=True), b''
+        meta['epoch'] = epoch
+        header = json.dumps(meta, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Metadata-Bytes', str(len(header)))
+        self.send_header('Content-Length', str(len(header) + len(cloud)))
+        self.end_headers()
+        try:
+            self.wfile.write(header)
+            self.wfile.write(cloud)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self,*_):
         pass

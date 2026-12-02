@@ -79,15 +79,19 @@ class ColourMap:
 
     def add(self, points, colours, distance):
         """points N×3 (map frame), colours N×3 uint8, distance N (to the camera)."""
+        values = (colours[:, 0].astype(np.float32)*65536 + colours[:, 1].astype(np.float32)*256
+                  + colours[:, 2].astype(np.float32))
+        self.add_values(points, values, distance)
+
+    def add_values(self, points, values, distance):
+        """Keep a scalar attribute (packed RGB or a semantic class ID) per voxel."""
         if not len(points):
             return
         cells = np.floor(points/self.voxel).astype(np.int64)
         keys = (cells[:, 0]+(1 << 20) << 42) | (cells[:, 1]+(1 << 20) << 21) | (cells[:, 2]+(1 << 20))
         order = np.lexsort((distance, keys))                   # nearest first inside each voxel
         first = order[np.r_[True, keys[order][1:] != keys[order][:-1]]]
-        packed = (colours[first, 0].astype(np.float32)*65536+colours[first, 1].astype(np.float32)*256
-                  + colours[first, 2].astype(np.float32))
-        for key, point, colour, near in zip(keys[first].tolist(), points[first], packed.tolist(), distance[first].tolist()):
+        for key, point, colour, near in zip(keys[first].tolist(), points[first], values[first].tolist(), distance[first].tolist()):
             row = self.index.get(key)
             if row is None:
                 if self.count == len(self.rows):
@@ -121,6 +125,10 @@ class Camera:
         self.received_at = None
         self.mount = None                    # (rotation, translation) LiDAR → optical, found once
         self.colours = ColourMap()
+        self.semantic = None
+        self.semantic_until = 0.0
+        self.semantic_pair = None
+        self.semantic_request_lock = threading.Lock()
         self.running = True
         threading.Thread(target=self.watch, daemon=True).start()
         if keep:
@@ -156,6 +164,7 @@ class Camera:
                 if self.frames and decoded[0] < self.frames[-1][0]-1.0:
                     self.frames.clear()          # the simulator's clock started over:
                     self.mount = None            # its robots may have been rebuilt too
+                    self.semantic = self.semantic_pair = None
                 self.frames.append(decoded)
                 self.received_at = time.monotonic()
 
@@ -198,13 +207,16 @@ class Camera:
         with self.lock:
             if not self.frames or self.info is None:
                 return 0
-            taken, optical, image = min(self.frames, key=lambda item: abs(item[0]-stamp))
+            matched = min(self.frames, key=lambda item: abs(item[0]-stamp))
+            view = self.semantic
+            info = self.info
+        taken, optical, image = matched
         if abs(taken-stamp) > MAX_GAP_S:
             return 0
         if self.mount is None:
             # LiDAR → camera: fixed on the robot, read once from its transform tree.
             self.mount = self.lookup(optical, frame, stamp)
-        _, width, height, fx, fy, cx, cy = self.info
+        info_frame, width, height, fx, fy, cx, cy = info
         if image.shape[1] != width or image.shape[0] != height:
             return 0
         rotation, translation = self.mount
@@ -213,11 +225,43 @@ class Camera:
             return 0
         distance = np.linalg.norm(sensor[index] @ rotation.T+translation, axis=1).astype(np.float32)
         with self.lock:
-            self.colours.add(world[index], image[v, u], distance)
+            points = world[index]
+            self.colours.add(points, image[v, u], distance)
+            if (info_frame == optical and view is not None and self.semantic is view
+                    and time.monotonic() < self.semantic_until):
+                self.semantic_pair = matched, points, u, v, distance
         return len(index)
+
+    def semantic_result(self, since):
+        """One inference request from a visible semantic tab; ordinary camera reads never call this."""
+        from perception.semantic import SemanticView
+        self.want()
+        if not self.semantic_request_lock.acquire(blocking=False):
+            return dict(status='Prédiction en cours…'), b''
+        try:
+            with self.lock:
+                now = time.monotonic()
+                if self.semantic is None:
+                    self.semantic = SemanticView()
+                view = self.semantic
+                pair = self.semantic_pair if now < self.semantic_until else None
+                self.semantic_pair = None
+                self.semantic_until = now + 4
+                if not self.frames or self.received_at is None or now - self.received_at > 3:
+                    reset = bool(since) and not str(since).startswith(view.generation + '-')
+                    return dict(status='En attente du flux RGB…', reset=reset), b''
+                frame = pair[0] if pair is not None else self.frames[-1]
+            result = view.render(frame, pair, since)
+            with self.lock:
+                if self.semantic is not view or not self.running:
+                    return dict(status='Carte réinitialisée…', reset=True), b''
+            return result
+        finally:
+            self.semantic_request_lock.release()
 
     def clear(self):
         with self.lock:
+            self.semantic = self.semantic_pair = None
             self.colours.clear()
             self.mount = None
 

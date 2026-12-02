@@ -8,6 +8,7 @@ const store = new Map();            // robot id -> state kept between polls
 const muted = new Set();            // robots left out of the common map
 const hidden = new Set();           // classes not drawn
 let robots = [], focus = null;      // focus: the robot being followed, or null for the common map
+let selected = null;                // the robot picked to be sent somewhere: the next click on the map is its order
 let mode = 'classes', connected = false, framed = false;
 let follow = true, aim = null;      // camera: follows the map until the user moves it
 let spectator = false;              // viewing from another machine: nothing to command, lighter data
@@ -100,7 +101,7 @@ function options() {
   const [low, high] = heightRange(), surface = mode === 'elevation' || mode === 'explore';
   return {...basis(), width, height, zoom, center, low, high, contour: contourStep(low, high),
           far: Math.max(20, Math.hypot(width, height) / zoom),
-          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3}[mode],
+          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3, semantic: 3}[mode],
           noTrace: mode === 'explore',   // past motion would clutter the exploration map
           // The terrain surface replaces the ground points in the elevation and exploration views.
           hide: [0, 1, 2, 3].map(k => hidden.has(k) || (surface && k === 1 && terrains(shown()).length > 0))};
@@ -115,7 +116,9 @@ function layers(visible) {
   for (const robot of visible) {
     const rgb = hexRGB(robot.color), live = fresh(robot);
     if (robot.mapData?.length) list.push({key: robot.id + 'map', data: robot.mapData, robot: rgb, live: false, alpha: live ? 1 : .45});
-    if (mode === 'rgb') {
+    if (mode === 'semantic') {
+      if (robot.semanticData?.length) list.push({key: robot.id + 'semantic', data: robot.semanticData, robot: rgb, live: false, alpha: 1, packed: true});
+    } else if (mode === 'rgb') {
       // The map stays as a dim background; what a camera has seen comes on top in its colours.
       if (robot.rgbData?.length) list.push({key: robot.id + 'rgb', data: robot.rgbData, robot: rgb, live: false, alpha: 1, packed: true});
     } else if (live && robot.scanData?.length) list.push({key: robot.id + 'scan', data: robot.scanData, robot: rgb, live: true, alpha: 1});
@@ -202,6 +205,10 @@ function marker(robot, labelled) {
   const [x, y, z, yaw] = robot.pose, p = project([x, y, z]);
   const ahead = project([x + Math.cos(yaw), y + Math.sin(yaw), z]);
   ctx.save(); ctx.translate(...p); ctx.globalAlpha = fresh(robot) ? 1 : .4;
+  if (robot.id === selected) {      // picked: waiting to be told where to go
+    ctx.strokeStyle = robot.color; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+  }
   ctx.fillStyle = robot.color;
   ctx.globalAlpha *= .16; ctx.beginPath(); ctx.arc(0, 0, 16, 0, Math.PI * 2); ctx.fill();
   ctx.globalAlpha /= .16; ctx.rotate(Math.atan2(ahead[1] - p[1], ahead[0] - p[0]));
@@ -372,7 +379,15 @@ function tasks(now) {
   // Each robot's route to its zone, dashes flowing towards the goal.
   for (const robot of robots) {
     const task = taskOf(robot);
-    if (!task?.goal || !task.path?.length || (focus && focus !== robot.id)) continue;
+    if (!task || (focus && focus !== robot.id)) continue;
+    if (task.manual) {
+      // Where it was sent by hand: a diamond, which stays once the robot is there.
+      const q = project(task.manual);
+      ctx.globalAlpha = 1; ctx.strokeStyle = robot.color; ctx.fillStyle = '#08090b'; ctx.lineWidth = 2; ctx.setLineDash([]);
+      ctx.beginPath(); ctx.moveTo(q[0], q[1] - 7); ctx.lineTo(q[0] + 7, q[1]); ctx.lineTo(q[0], q[1] + 7); ctx.lineTo(q[0] - 7, q[1]);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    if (!task.goal || !task.path?.length) continue;
     const route = task.path.slice(); if (robot.pose) route[0] = robot.pose.slice(0, 3);
     const line = () => { ctx.beginPath(); route.forEach((point, i) => { const p = project(point); i ? ctx.lineTo(...p) : ctx.moveTo(...p); }); ctx.stroke(); };
     ctx.strokeStyle = robot.color;
@@ -405,13 +420,89 @@ async function loadMission() {
     }
   } catch (error) { console.error(error); } finally { missionLoading = false; }
 }
-async function command(action) {
+async function command(action, details = {}) {
   try {
     const response = await fetch('/api/explore', {method: 'POST', headers: {'Content-Type': 'application/json'},
-                                                  body: JSON.stringify({action}), signal: AbortSignal.timeout(6000)});
+                                                  body: JSON.stringify({action, ...details}), signal: AbortSignal.timeout(6000)});
     if (response.ok) mission = (await response.json()).exploration;
   } catch (error) { console.error(error); }
   refresh();
+}
+
+// --- Orders by hand: pick a robot, then a point of the map ------------------
+// A robot this page may drive, under a point of the screen.
+function robotAt(sx, sy) {
+  let found = null, reach = 20;
+  if (!spectator) for (const robot of shown()) {
+    if (!robot.pose || !taskOf(robot)) continue;
+    const p = project(robot.pose), gap = Math.hypot(p[0] - sx, p[1] - sy);
+    if (gap < reach) { found = robot; reach = gap; }
+  }
+  return found;
+}
+function select(id) { selected = id; refresh(); }
+// Ground heights of the exploration map by cell, rebuilt when that map changes.
+let relief = null;
+const cellKey = (ix, iy) => (ix + 32768) * 65536 + iy + 32768;
+function heights() {
+  if (!missionRows?.length) return null;
+  if (relief?.rows === missionRows) return relief;
+  const rows = missionRows, cells = new Map();
+  let low = Infinity, high = -Infinity;
+  for (let i = 0; i < rows.length; i += 4) {
+    cells.set(cellKey(rows[i], rows[i + 1]), rows[i + 2]);
+    if (rows[i + 2] < low) low = rows[i + 2];
+    if (rows[i + 2] > high) high = rows[i + 2];
+  }
+  return (relief = {rows, cells, smooth: new Map(), low, high, cell: mission?.cell || .25});
+}
+// The ground at a cell: the median height of the cells around it. Here and there a
+// cell carries the height of what stands on it (a trunk, the roof of a car); a
+// click must go through such a spike to the ground behind it.
+function groundAt(ground, ix, iy) {
+  const key = cellKey(ix, iy);
+  let z = ground.smooth.get(key);
+  if (z === undefined) {
+    const around = [];
+    for (let a = -2; a <= 2; a++) for (let b = -2; b <= 2; b++) {
+      const other = ground.cells.get(cellKey(ix + a, iy + b));
+      if (other !== undefined) around.push(other);
+    }
+    z = around.sort((p, q) => p - q)[around.length >> 1];
+    ground.smooth.set(key, z);
+  }
+  return z;
+}
+// The ground under a point of the screen. The view has no perspective: that point
+// is a straight line through the scene, walked from above until it passes under
+// the known ground. Where no ground is known along it (a click in the dark), the
+// point of the line at height `z`.
+function pick(sx, sy, z) {
+  const axes = basis(), a = (sx - width / 2) / zoom, b = (height / 2 - sy) / zoom, d = axes.depth;
+  const start = center.map((v, k) => v + a * axes.right[k] + b * axes.up[k]);
+  const at = level => start.map((v, k) => v + (level - start[2]) / d[2] * d[k]);
+  const ground = heights();
+  if (ground) {
+    // Half a cell sideways at most, and a hand's width down, per step.
+    const step = Math.min(.5 * ground.cell / Math.hypot(d[0], d[1]), .1 / d[2]) * d[2];
+    for (let level = ground.high + .5; level >= ground.low - .5; level -= step) {
+      const p = at(level), ix = Math.floor(p[0] / ground.cell), iy = Math.floor(p[1] / ground.cell);
+      const known = ground.cells.get(cellKey(ix, iy));
+      if (known === undefined || level > known) continue;      // over what is not mapped, or still above the ground
+      const z = groundAt(ground, ix, iy);
+      if (level <= z) return at(z);
+    }
+  }
+  return at(z);
+}
+// A click on the map (not a drag): on a robot, it is picked or let go; anywhere
+// else, the picked robot is sent there.
+function clicked(sx, sy) {
+  const robot = robotAt(sx, sy), chosen = selected && store.get(selected);
+  if (robot) return select(robot.id === selected ? null : robot.id);
+  if (!chosen || spectator) return;
+  const [x, y] = pick(sx, sy, chosen.pose?.[2] ?? center[2]);
+  command('goto', {robot: selected, x, y});
 }
 // Explored ground, in small print; its tooltip tells whether the robots' maps agree.
 function explored() {
@@ -519,6 +610,11 @@ function drawMinimap(visible) {
   };
   for (const robot of visible) {
     const task = taskOf(robot);
+    if (task?.manual) {
+      const p = toMap(task.manual[0], task.manual[1]);
+      c.strokeStyle = robot.color; c.globalAlpha = 1; c.lineWidth = 1.3; c.setLineDash([]); c.beginPath();
+      c.moveTo(p[0], p[1] - 4.5); c.lineTo(p[0] + 4.5, p[1]); c.lineTo(p[0], p[1] + 4.5); c.lineTo(p[0] - 4.5, p[1]); c.closePath(); c.stroke();
+    }
     if (task?.goal && task.path?.length) {
       c.strokeStyle = robot.color; c.globalAlpha = .95; c.lineWidth = 1.3; c.setLineDash([3, 3]); c.beginPath();
       task.path.forEach((p, i) => i ? c.lineTo(...toMap(p[0], p[1])) : c.moveTo(...toMap(p[0], p[1]))); c.stroke();
@@ -585,7 +681,7 @@ function draw() {
   }
   // Keep the pulse of moving objects alive between two polls.
   if (easing || watch?.contacts.length || visible.some(r => fresh(r) && movers(r).length)
-      || (mission?.active && robots.some(r => taskOf(r)?.goal))) requestDraw();
+      || robots.some(r => taskOf(r)?.path?.length)) requestDraw();
 }
 
 // --- Robots: one card and one live view each ------------------------------
@@ -628,11 +724,113 @@ async function loadRgb(robot) {
     }
   } catch (error) { console.error(error); } finally { robot.rgbBusy = false; }
 }
+// Each request processes at most one frame. Leaving the view sends no further work.
+const semanticCameras = () => robots.filter(r => r.camera?.supported &&
+  (focus ? r.id === focus : !muted.has(r.id)));
+let semanticPanelKey = null;
+
+function updateSemanticPanel() {
+  const panel = $('semantic-panel');
+  panel.hidden = mode !== 'semantic';
+  if (panel.hidden) return;
+  const cameras = semanticCameras();
+  const key = JSON.stringify([scene, ...cameras.map(r => [r.id, r.semantic?.stamp, r.semanticRevision, r.semanticNote])]);
+  if (key === semanticPanelKey) return;
+  semanticPanelKey = key;
+  const figures = cameras.map(robot => {
+    const figure = document.createElement('figure'), title = document.createElement('figcaption');
+    title.textContent = robot.name;
+    figure.append(title);
+    if (robot.semantic?.mask) {
+      const img = document.createElement('img');
+      const names = robot.semantic.present.map(id => robot.semantic.legend[id].name).join(', ');
+      img.alt = 'Masque sémantique de ' + robot.name + ' · ' + names;
+      img.title = names;
+      img.src = 'data:image/png;base64,' + robot.semantic.mask;
+      img.style.aspectRatio = robot.semantic.width + ' / ' + robot.semantic.height;
+      figure.append(img);
+    }
+    const note = document.createElement('small');
+    note.textContent = robot.semanticNote || 'En attente du flux RGB…';
+    figure.append(note);
+    return figure;
+  });
+  let fallback = 'Cette démo ne fournit pas de caméra RGB. Sélectionnez Isaac Sim.';
+  if (scene === 'live') {
+    fallback = robots.some(r => r.camera?.supported) ? 'Sélectionnez un robot équipé d’une caméra RGB.'
+      : 'Caméras indisponibles. Une fois le pont Zenoh en ligne, rouvrez la scène Isaac Sim.';
+  }
+  $('semantic-masks').replaceChildren(...(figures.length ? figures : [fallback]));
+  const legend = cameras.find(r => r.semantic)?.semantic.legend || [];
+  $('semantic-legend').replaceChildren(...legend.map(({name, color}) => {
+    const label = document.createElement('span'), swatch = document.createElement('i');
+    swatch.style.backgroundColor = color;
+    label.append(swatch, name);
+    return label;
+  }));
+}
+
+function cancelSemantic() {
+  for (const robot of robots) robot.semanticRequest?.abort();
+  semanticPanelKey = null;
+}
+
+async function loadSemantic(robot) {
+  if (robot.semanticRequest || performance.now() < (robot.semanticNext || 0)) return;
+  const controller = new AbortController(), epoch = robot.epoch;
+  robot.semanticRequest = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('/api/semantic', {method: 'POST', signal: controller.signal,
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({robot: robot.id, since: robot.semanticRevision})});
+    if (!response.ok) throw new Error('Caméra indisponible (HTTP ' + response.status + ')');
+    const buffer = await response.arrayBuffer(), offset = Number(response.headers.get('X-Metadata-Bytes'));
+    const info = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 0, offset)));
+    if (controller.signal.aborted || mode !== 'semantic' || store.get(robot.id) !== robot || epoch !== robot.epoch || epoch !== info.epoch) return;
+    if (info.reset) {
+      robot.semantic = robot.semanticData = robot.semanticLabels = robot.semanticRevision = null;
+    }
+    if (info.mask) {
+      robot.semantic = info;
+      if (info.revision !== robot.semanticRevision) {
+        const data = new Float32Array(buffer.slice(offset));
+        const palette = info.legend.map(c => parseInt(c.color.slice(1), 16));
+        const labels = new Uint8Array(data.length / 4);
+        for (let i = 0; i < labels.length; i++) {
+          const offset = i * 4 + 3;
+          labels[i] = data[offset];
+          data[offset] = palette[labels[i]];
+        }
+        robot.semanticLabels = labels;
+        robot.semanticData = data;
+        robot.semanticRevision = info.revision;
+      }
+    }
+    robot.semanticNote = info.status || (info.count ? number(info.count) + ' points classés' : 'Masque reçu · en attente du LiDAR synchronisé');
+  } catch (error) {
+    if (!controller.signal.aborted) robot.semanticNote = error.message;
+  } finally {
+    clearTimeout(timeout);
+    robot.semanticRequest = null;
+    robot.semanticNext = performance.now() + 700;
+    updateSemanticPanel();
+    requestDraw();
+  }
+}
+
+function pollSemantic() {
+  updateSemanticPanel();
+  if (mode === 'semantic' && !document.hidden && !spectator && !switching) {
+    for (const robot of semanticCameras()) loadSemantic(robot);
+  }
+}
+document.addEventListener('visibilitychange', () => document.hidden ? cancelSemantic() : pollSemantic());
 setInterval(() => {
   for (const robot of robots) {
     if (robot.cameraOn && listed) { const card = $(`robot-${robot.id}`); if (card) cameraView(robot, card); }
     if (mode === 'rgb' && robot.camera?.supported) loadRgb(robot);
   }
+  pollSemantic();
 }, 280);
 
 function liveView(robot, card) {
@@ -697,16 +895,24 @@ function cards() {
       const task = document.createElement('div'); task.className = 'task'; task.hidden = true;
       task.append(document.createElement('i'), document.createElement('span'));
       card.append(view, name, task, eye); $('robots').append(card);
-      card.onclick = () => { focus = focus === robot.id ? null : robot.id; refresh(); if (!focus) fit(); };
+      // A click follows the robot and, if it can be driven, picks it: the next click on the map sends it there.
+      card.onclick = () => {
+        focus = focus === robot.id ? null : robot.id;
+        if (focus) selected = taskOf(robot) && !spectator ? robot.id : selected;
+        else if (selected === robot.id) selected = null;
+        refresh(); if (!focus) fit();
+      };
       card.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); card.click(); } };
     }
     const offline = !robot.pose, isMuted = muted.has(robot.id);
     card.classList.toggle('offline', offline);
     card.classList.toggle('stale', !offline && !fresh(robot));
     card.classList.toggle('focus', focus === robot.id);
+    card.classList.toggle('picked', selected === robot.id);
     card.classList.toggle('muted', isMuted);
     card.setAttribute('aria-pressed', String(focus === robot.id));
-    card.title = robot.error || (focus === robot.id ? 'Revenir à la carte commune' : `Suivre ${robot.name}`);
+    card.title = robot.error || (focus === robot.id ? 'Revenir à la carte commune'
+      : taskOf(robot) && !spectator ? `Suivre ${robot.name} et le choisir pour l’envoyer à un point de la carte` : `Suivre ${robot.name}`);
     const eye = card.querySelector('.eye');
     eye.hidden = offline;
     eye.title = isMuted ? 'Afficher dans la carte commune' : 'Retirer de la carte commune';
@@ -764,12 +970,30 @@ function refresh() {
   button.parentElement.hidden = button.hidden;      // no empty group, no stray separator
   $('title').title = spectator ? 'Afficher ou masquer les robots — vous êtes spectateur, en lecture seule' : 'Afficher ou masquer les robots';
   if (mission?.available) {
-    button.classList.toggle('live', mission.active);
-    button.querySelector('span').textContent = mission.active ? 'Arrêter' : 'Explorer';
-    button.title = mission.active ? 'Arrêter tous les robots (Échap)' : 'Lancer l’exploration : les robots se déplacent';
-    button.setAttribute('aria-pressed', String(mission.active));
+    // "Stop" as long as something of ours may be moving: the fleet explores, or a robot is on its way to a point.
+    const driving = Boolean(mission.driving);
+    button.classList.toggle('live', driving);
+    button.querySelector('span').textContent = driving ? 'Arrêter' : 'Explorer';
+    button.title = driving ? 'Arrêter tous les robots (Échap)' : 'Lancer l’exploration : les robots se déplacent';
+    button.setAttribute('aria-pressed', String(driving));
+  }
+  // The picked robot, and what the next click on the map will do.
+  if (selected && (spectator || !mission?.robots?.[selected] || !store.get(selected))) selected = null;
+  const chosen = selected && store.get(selected), order = $('order');
+  order.hidden = !chosen;
+  canvas.classList.toggle('aim', Boolean(chosen));
+  if (chosen) {
+    const text = `${chosen.name} — cliquer sur la carte pour l’y envoyer`, held = Boolean(taskOf(chosen)?.manual);
+    order.style.setProperty('--robot', chosen.color);
+    if ($('order-text').textContent !== text) $('order-text').textContent = text;
+    $('order-release').hidden = !held;
+    $('order-release').title = mission.active ? 'Ce robot reprend l’exploration avec les autres' : 'Ce robot s’arrête';
   }
   document.querySelector('[data-mode=explore]').hidden = !mission?.available;
+  const semanticButton = document.querySelector('[data-mode=semantic]');
+  semanticButton.hidden = spectator;
+  semanticButton.setAttribute('aria-pressed', String(mode === 'semantic'));
+  $('semantic-panel').hidden = mode !== 'semantic';
   document.querySelector('[data-mode=rgb]').hidden = !robots.some(r => r.camera?.supported);
   cards(); roster(); requestDraw();
 }
@@ -816,7 +1040,8 @@ async function loadMap(robot) {
 }
 // The server changed scene: nothing of the previous one may stay on the page.
 function forget() {
-  store.clear(); muted.clear(); robots = []; focus = null;
+  cancelSemantic();
+  store.clear(); muted.clear(); robots = []; focus = null; selected = null;
   $('robots').replaceChildren();
   mission = null; missionRows = null; missionMesh = null; missionVersion = 0; watch = null;
   rasters.mission = rasters.elevation = null; minimap = null;
@@ -842,6 +1067,8 @@ async function poll() {
         robot.scanVersion = 0; robot.mapVersion = 0;
         robot.elevationRows = null; robot.terrain = null; robot.elevationVersion = 0; robot.terrainRange = null;
         robot.rgbData = null; robot.rgbVersion = 0;
+        robot.semanticRequest?.abort();
+        robot.semantic = robot.semanticData = robot.semanticLabels = robot.semanticRevision = robot.semanticNote = null;
       }
       return Object.assign(robot, status);
     });
@@ -863,7 +1090,9 @@ async function poll() {
 // --- Controls -------------------------------------------------------------
 $('fit').onclick = () => { focus = null; refresh(); fit(); };
 function setMode(next) {
+  if (mode === 'semantic' && next !== mode) cancelSemantic();
   mode = next;
+  pollSemantic();
   if (mode === 'explore' && missionRows && !missionMesh) missionMesh = terrainMesh(missionRows, mission?.cell || .25, true);
   refresh();
 }
@@ -874,10 +1103,12 @@ $('title').onclick = () => {
   refresh();
 };
 $('explore').onclick = () => {
-  if (mission?.active) return command('stop');
+  if (mission?.driving) return command('stop');
   setMode('explore');
   command('start');
 };
+$('order-release').onclick = () => { if (selected) command('release', {robot: selected}); };
+$('order-close').onclick = () => select(null);
 // Reset: the first click arms the button for three seconds, the second wipes every
 // map on the server. Nothing can be brought back, so one click is not enough.
 let armed = null;
@@ -908,8 +1139,12 @@ async function changeScene(next) {
   } catch (error) { console.error(error); }
   switching = false; refresh();
 }
-// Escape always stops the robots, wherever the focus is.
-addEventListener('keydown', event => { if (event.key === 'Escape' && mission?.active && !spectator) command('stop'); });
+// Escape always stops the robots, wherever the focus is; the robot picked is let go.
+addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || spectator) return;
+  if (mission?.driving) command('stop');
+  if (selected) select(null);
+});
 for (const button of document.querySelectorAll('[data-class]')) button.onclick = () => {
   const label = Number(button.dataset.class);
   hidden.has(label) ? hidden.delete(label) : hidden.add(label);
@@ -918,9 +1153,11 @@ for (const button of document.querySelectorAll('[data-class]')) button.onclick =
 function changeZoom(factor) { follow = false; zoom = Math.max(.2, Math.min(300, zoom * factor)); requestDraw(); }
 canvas.addEventListener('wheel', event => { event.preventDefault(); changeZoom(Math.exp(-event.deltaY * .001)); }, {passive: false});
 canvas.oncontextmenu = event => event.preventDefault();
+let press = null;                   // where the pointer went down, while it may still be a click and not a drag
 canvas.onpointerdown = event => {
   canvas.focus();
   dragging = [event.clientX, event.clientY, event.button === 2 || event.shiftKey];
+  press = event.button === 0 && !event.shiftKey ? [event.clientX, event.clientY] : null;
   canvas.setPointerCapture(event.pointerId);
 };
 function pan(dx, dy) {
@@ -930,7 +1167,11 @@ function pan(dx, dy) {
   for (let k = 0; k < 3; k++) center[k] += (-axes.right[k] * dx + axes.up[k] * dy) / zoom;
 }
 canvas.onpointermove = event => {
-  if (!dragging) return;
+  const box = canvas.getBoundingClientRect();
+  if (!dragging) { canvas.classList.toggle('over', Boolean(robotAt(event.clientX - box.left, event.clientY - box.top))); return; }
+  // A few pixels of tremor do not make a drag: the view stays still, and it is a click.
+  if (press && Math.hypot(event.clientX - press[0], event.clientY - press[1]) < 4) return;
+  press = null;
   const dx = event.clientX - dragging[0], dy = event.clientY - dragging[1];
   follow = false;
   if (!dragging[2] && !event.shiftKey) {
@@ -940,7 +1181,12 @@ canvas.onpointermove = event => {
   dragging = [event.clientX, event.clientY, dragging[2]];
   requestDraw();
 };
-canvas.onpointerup = canvas.onpointercancel = () => { dragging = null; };
+canvas.onpointerup = event => {
+  const box = canvas.getBoundingClientRect(), click = dragging && press;
+  dragging = press = null;
+  if (click) clicked(event.clientX - box.left, event.clientY - box.top);
+};
+canvas.onpointercancel = () => { dragging = press = null; };
 canvas.onkeydown = event => {
   const key = event.key.toLowerCase(), step = event.shiftKey ? 60 : 20;
   const moves = {z: [0, step], w: [0, step], arrowup: [0, step], s: [0, -step], arrowdown: [0, -step],
@@ -954,6 +1200,14 @@ canvas.onkeydown = event => {
 $('export').onclick = () => {
   const lines = [], view = options();
   for (const robot of shown()) {
+    if (mode === 'semantic') {
+      const data = robot.semanticData || [];
+      for (let i = 0; i < data.length; i += 4) {
+        const packed = data[i + 3];
+        lines.push(`${data[i]} ${data[i + 1]} ${data[i + 2]} ${unpackRGB(packed).join(' ')} 0 ${robot.semanticLabels[i / 4]}`);
+      }
+      continue;
+    }
     if (mode === 'rgb') {       // the camera-coloured points, as they are shown
       const data = robot.rgbData || [];
       for (let i = 0; i < data.length; i += 4) lines.push(`${data[i]} ${data[i + 1]} ${data[i + 2]} ${unpackRGB(data[i + 3]).join(' ')} 0 0`);

@@ -11,6 +11,7 @@ autour d'un poste pour signaler qui s'en approche.
   continu pour qu'un changement de repère ne les dédouble pas.
 - **Explorer** : une carte de traversabilité partagée, des zones à découvrir
   réparties entre les robots, des trajets et des commandes de vitesse.
+- **Diriger** : un clic sur un robot, un clic sur la carte, et il y va.
 - **Surveiller** : des rondes dans un rayon donné autour d'un poste ; les
   personnes vues par les robots deviennent des contacts, identifiés comme alliés
   ou ennemis, avec une alerte quand un ennemi entre dans le cercle intérieur.
@@ -106,7 +107,7 @@ Par robot, l'essentiel :
 | `frame`, `base_frame` | repère de la carte et repère du robot |
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
-| `camera` | active la caméra (option, éteinte par défaut) |
+| `camera` | active la caméra à la demande (activée pour Scout et Husky dans Isaac Sim) |
 | `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
@@ -117,24 +118,32 @@ décrits dans [perception/README.md](perception/README.md).
 - **Optimus** (en haut à gauche) : affiche ou masque la liste des robots. Chaque
   carte montre le scan en direct du robot et sa tâche ; un clic la suit.
 - **Barre du bas** : Isaac Sim / Démo 1 / Démo 2 · Explorer / Arrêter · couleurs
-  (Classes, Élévation, Exploration, Robots) · recentrer, exporter en PLY,
+  (Classes, Élévation, Exploration, RGB, Visualisation sémantique, Robots) · recentrer, exporter en PLY,
   réinitialiser la carte.
 - **Mini-carte** (en haut à droite) : tout le terrain vu de dessus ; un clic y
   centre la vue. **m² explorés** en bas à gauche.
+- **Envoyer un robot à un point** : un clic sur un robot — sur la carte, ou sur sa
+  fiche dans la liste — le choisit (anneau en pointillés, pastille au-dessus de la
+  barre) ; un clic sur la carte l'y envoie, que la flotte explore ou non. Il
+  contourne les obstacles, s'arrête sur le point (losange à sa couleur) et y reste.
+  Un point dans un mur ou hors de la carte connue : il s'en approche au plus près.
+  Un autre clic change de point ; **Annuler l'ordre**, dans la pastille, le rend à
+  l'exploration ; **Explorer** y rend toute la flotte ; **Arrêter** arrête tout.
 - **Poste gardé** (démo 2) : le poste et ses deux cercles sur la carte, chaque
   personne dans une boîte à sa couleur (rouge : ennemi, vert : allié, orange : en
   cours d'identification), la liste des contacts sous la mini-carte (distance et
   direction depuis le poste, robot qui le voit ; un clic y centre la vue) et une
   alerte en haut de page.
 - Souris : glisser pour tourner, Maj + glisser ou clic droit pour déplacer,
-  molette pour zoomer. Échap arrête les robots.
+  molette pour zoomer. Échap arrête les robots et lâche le robot choisi.
 
 Détails dans [viewer/README.md](viewer/README.md).
 
 ## Commander des robots : ce qui est garanti
 
 - Rien ne bouge sans `"explore": true` et `"cmd_vel_topic"` sur le robot, ni
-  avant un clic sur **Explorer**. Un robot que le programme ne conduit pas ne
+  avant un clic sur **Explorer** ou un ordre donné à la main (un robot choisi,
+  puis un point de la carte). Un robot que le programme ne conduit pas ne
   reçoit aucun message, pas même un zéro.
 - Seule la machine qui fait tourner le site peut commander et changer de scène,
   qu'elle ouvre le site par `localhost` ou par sa propre adresse réseau ; les
