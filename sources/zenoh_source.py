@@ -21,10 +21,11 @@ import threading
 import time
 import numpy as np
 import project  # noqa: F401 — vendor/ on the path, for the Zenoh client
-from perception.camera import Camera
+from perception.camera import Camera, decode_image, decode_info
 from sources.base import Scan, TransformUnavailable
 
 FLOAT32 = 7
+CAMERA_CHECK_PERIOD_S = 2.0   # how often the demand for the camera's images is looked at
 
 
 class Cdr:
@@ -216,6 +217,62 @@ class TransformBuffer:
         raise TransformUnavailable(f'Aucun lien entre {target} et {source}')
 
 
+class ZenohCamera:
+    """The colour camera of a robot over Zenoh: subscribed to its images and their
+    calibration only while somebody watches (`camera.wanted()`), or always with `keep`.
+    The images are decoded here; perception/camera.py does the rest."""
+
+    def __init__(self, session, image_key, info_key, camera, keep=False):
+        self.session = session
+        self.keys = (image_key, info_key)
+        self.camera = camera
+        self.keep = keep
+        self.subscribers = []
+        self.running = True
+        if keep:
+            self.check()
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while self.running:
+            time.sleep(CAMERA_CHECK_PERIOD_S)
+            self.check()
+
+    def check(self):
+        wanted = self.keep or self.camera.wanted()
+        if wanted and not self.subscribers:
+            image_key, info_key = self.keys
+            self.subscribers = [self.session.declare_subscriber(image_key, self.on_image),
+                                self.session.declare_subscriber(info_key, self.on_info)]
+            self.camera.receiving = True
+        if not wanted and self.subscribers:
+            self.stop()
+
+    def stop(self):
+        for subscriber in self.subscribers:
+            subscriber.undeclare()
+        self.subscribers = []
+        self.camera.receiving = False
+        self.camera.stopped()
+
+    def on_image(self, sample):
+        try:
+            decoded = decode_image(Cdr, sample.payload.to_bytes())
+        except Exception:
+            return
+        if decoded:
+            self.camera.on_image(*decoded)
+
+    def on_info(self, sample):
+        try:
+            self.camera.on_info(decode_info(Cdr, sample.payload.to_bytes()))
+        except Exception:
+            pass
+
+    def close(self):
+        self.running = False
+
+
 class ZenohSource:
     """Subscribes to one robot's keys and feeds its worker. Publishes nothing,
     except velocity commands when the robot declares a `cmd_vel_topic`."""
@@ -244,10 +301,14 @@ class ZenohSource:
                             for name, handler in handlers]
         topic = config.get('cmd_vel_topic')
         self.camera = None
+        self.camera_link = None
         if config.get('camera') and config.get('camera_topic', 'rgb'):
-            self.camera = Camera(self.session, key(config.get('camera_topic', 'rgb')),
-                                 key(config.get('camera_info_topic', 'camera_info')), self.buffer.lookup, Cdr,
-                                 keep=bool(config.get('camera_keep', False)))
+            # No calibration file: the camera pose is read from the robot's transform tree.
+            self.camera = Camera(lookup=self.buffer.lookup)
+            image_key = key(config.get('camera_topic', 'rgb'))
+            info_key = key(config.get('camera_info_topic', 'camera_info'))
+            keep = bool(config.get('camera_keep', False))
+            self.camera_link = ZenohCamera(self.session, image_key, info_key, self.camera, keep)
         self.command_key = key(topic) if topic else None
         self.publisher = self.session.declare_publisher(self.command_key) if topic else None
         self.can_command = self.publisher is not None
@@ -315,5 +376,6 @@ class ZenohSource:
 
     def close(self):
         if self.camera:
+            self.camera_link.close()
             self.camera.close()
         self.session.close()

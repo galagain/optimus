@@ -23,6 +23,10 @@ With `"patrol": true` the robots do not stop once everything is explored: they
 make rounds. The area is cut into squares; a robot without a zone goes to the
 square nobody has come near for longest, and the others keep away from it.
 
+A robot with `"steering": "ackermann"` (the Patrol) cannot turn on the spot: its path
+comes from a search that knows its turning radius and may back up (car_planner.py), and
+it is followed in the gear the path asks for (car.py).
+
 A robot can also be sent to a point by hand (`goto`): it leaves the shared tasks,
 drives to the reachable cell closest to that point and stays there until it is
 told otherwise (another point, `release`, `start` or `stop`).
@@ -38,6 +42,8 @@ import numpy as np
 import project  # noqa: F401 — vendor/ on the path, for SciPy
 from scipy import ndimage
 from exploration.deadman import Deadman
+from exploration import car
+from exploration.car_planner import FORWARD, REVERSE, CarMap, body_cost, plan_route
 from perception import consistency
 from perception.native_backend import dijkstra
 
@@ -77,6 +83,98 @@ DEFAULTS = dict(
     turn_rps=0.8,
     lookahead_m=1.2,
 )
+
+
+# --- Car-like robots ("steering": "ackermann" on the robot) -------------------------
+CAR_TURN_RADIUS_M = 1.6          # default turning radius of the routes (rear axle centre)
+CAR_AXLE_TO_CENTRE_M = 0.325     # default distance from the rear axle to the robot's middle
+CAR_REVERSE_SPEED_MPS = 0.25     # default speed backwards
+CAR_ESCAPE_M = 1.5               # a robot standing too close to an obstacle may still leave:
+CAR_ESCAPE_COST = 9.0            # cells this near to it are open to its route, at this cost
+CAR_ROUTE_GOAL_SHIFT_M = 1.0     # a route is kept while its goal has not moved more than this
+ARRIVAL_SLACK_M = 0.15           # a robot sent to a point by hand is there within the
+                                 # tolerance plus this
+GOTO_RESUME_M = 1.0              # a robot that stopped short of that point sets off again
+                                 # once the map opens a cell this much closer to it
+CAR_TURNAROUND_CYCLES = 5        # driving cycles stopped before setting off the other way
+CAR_STUCK_S = 6.0                # told to move for that long without moving: stuck
+CAR_STUCK_TRAVEL_M = 0.25        # "moving" means having covered this distance
+CAR_ACCELERATION_MPS2 = 0.5      # 0 to 0.4 m/s in 0.8 s: 1.5 jolted the Patrol (150 kg)
+CAR_DECELERATION_MPS2 = 0.8      # planned slowdowns (a turn, the end of a leg); a stop stays
+                                 # immediate (halt)
+BLOCKED_AFTER_S = 3.0            # something stays in the way that long: its place is marked
+BLOCKED_STATIC_S = 120.0         # how long a place found blocked is avoided...
+BLOCKED_MOVING_S = 15.0          # ... when only moving objects stood there: people move on
+GIVEWAY_REACH_M = 2.5            # a moving object closer than this, ahead, makes a robot wait
+GIVEWAY_HALF_WIDTH_M = 1.5       # ... when it is less than this to the side of its way
+GIVEWAY_CONFIRM_S = 0.3          # ... and has stayed in its way this long
+GIVEWAY_HOLD_S = 1.0             # the robot sets off again once nothing was there this long
+OWN_BODY_M = 1.5                 # a "moving object" this close to a robot is that robot itself
+DYNAMIC_CLASS = 3                # class of a moving point in a scan (viewer/README.md)
+BODY_LOW_M = 0.2                 # returns between these heights above the ground are in
+BODY_HIGH_M = 1.3                # the way of a robot body
+GROUND_CLASS = 1                 # class of a ground point in a scan (viewer/README.md)
+
+
+def moving_in_the_way(objects, pose, direction, fleet):
+    """True when one of the moving `objects` is close ahead of a robot at `pose` (x, y,
+    yaw of its middle), in its direction of travel (FORWARD or REVERSE). One passing
+    behind or beside it does not stop it: on 2 Dec 2026 people walking behind the Patrol
+    stopped its exploration. `fleet`: (x, y) of every robot; an object close to one of
+    them is that robot, seen moving by the LiDAR of the others."""
+    x, y, yaw = pose
+    for item in objects:
+        dx = item['x'] - x
+        dy = item['y'] - y
+        if math.hypot(dx, dy) >= GIVEWAY_REACH_M:
+            continue
+        along = (dx * math.cos(yaw) + dy * math.sin(yaw)) * direction
+        aside = -dx * math.sin(yaw) + dy * math.cos(yaw)
+        if along <= 0.0 or abs(aside) >= GIVEWAY_HALF_WIDTH_M:
+            continue
+        gaps = [math.hypot(item['x'] - fx, item['y'] - fy) for fx, fy in fleet]
+        if min(gaps) <= OWN_BODY_M:
+            continue
+        return True
+    return False
+
+
+def blocked_memory_s(hits):
+    """How long a place found blocked is avoided, given the returns that stood there
+    (rows x, y, z, class): people move on, a box does not."""
+    static_hits = hits[hits[:, 3] != DYNAMIC_CLASS]
+    if len(static_hits) == 0:
+        return BLOCKED_MOVING_S
+    return BLOCKED_STATIC_S
+
+
+def returns_in_the_way(cloud, ground_z, pose, direction, start_m, reach_m, half_width_m):
+    """Rows of `cloud` (x, y, z, class) standing where the robot is about to drive.
+
+    pose: (x, y, yaw) of the middle of the robot; direction: FORWARD or REVERSE.
+    The corridor goes from `start_m` to `reach_m` from the middle, `half_width_m` to each
+    side. Ground points do not count, nor what is below or above a robot body."""
+    x, y, yaw = pose
+    dx = cloud[:, 0] - x
+    dy = cloud[:, 1] - y
+    along = (dx * math.cos(yaw) + dy * math.sin(yaw)) * direction
+    aside = -dx * math.sin(yaw) + dy * math.cos(yaw)
+    height = cloud[:, 2] - ground_z
+    in_corridor = (along > start_m) & (along < reach_m) & (np.abs(aside) < half_width_m)
+    at_body_height = (height > BODY_LOW_M) & (height < BODY_HIGH_M)
+    not_ground = cloud[:, 3] != GROUND_CLASS
+    return cloud[in_corridor & at_body_height & not_ground]
+
+
+def car_cost(grid, cost, x, y):
+    """Cost map for the route of a car-like robot standing at (x, y): the explorer's, with
+    the cells around the robot opened when they are only too close to an obstacle. The
+    robot could not leave such a place otherwise (its own cell has no cost)."""
+    near = np.zeros(grid.shape, dtype=bool)
+    grid.stamp(near, x, y, CAR_ESCAPE_M)
+    opened = cost.copy()
+    opened[near & (grid.cls == MARGIN)] = CAR_ESCAPE_COST
+    return opened
 
 
 def disc(radius_cells):
@@ -228,7 +326,9 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
         grid.stamp(lethal, x, y, radius)
     clearance = ndimage.distance_transform_edt(~lethal)*cell if lethal.any() else np.full(shape, 1e3)
     passable = known & ~lethal
-    keep_out = config['robot_radius_m']+config['safety_m']
+    # `body_radius_m`: car-like robots covered by several circles (their `body_circles_m`,
+    # car_planner.py) are kept away from obstacles by the radius of one of those circles.
+    keep_out = config.get('body_radius_m', config['robot_radius_m'])+config['safety_m']
     free = passable & (clearance >= keep_out)
     near = np.clip(1-(clearance-keep_out)/config['margin_m'], 0, 1)
     cost = (1+8*near**2+2*np.clip(slope/config['max_slope_deg'], 0, 1)**2).astype(np.float32)
@@ -371,6 +471,14 @@ def reachable_near(dist, grid, x, y, keep=None):
     return int(ii[best]), int(jj[best])
 
 
+def path_length(path):
+    """Length in metres of a path [[x, y, z], ...], measured on the map (x, y)."""
+    length = 0.0
+    for before, after in zip(path, path[1:]):
+        length += math.dist(before[:2], after[:2])
+    return length
+
+
 def route(grid, search, goal, pose):
     """Way from the robot to the cell `goal`: ([[x, y, z], ...], length in metres)."""
     path = [[pose[0], pose[1], pose[2]]]
@@ -378,7 +486,7 @@ def route(grid, search, goal, pose):
         x, y = grid.world(i, j)
         z = float(grid.terrain[i, j]) if not np.isnan(grid.terrain[i, j]) else pose[2]
         path.append([round(x, 2), round(y, 2), round(z, 2)])
-    return path, sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
+    return path, path_length(path)
 
 
 def assign(robots, zone_list, grid, config):
@@ -438,6 +546,8 @@ def assign(robots, zone_list, grid, config):
 TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', moving='Explore',
             blocked='Obstacle devant — contourne', giveway='Laisse passer un objet mobile',
             stuck='Coincé — recule', done='Plus rien à explorer ici', nolidar='LiDAR muet — arrêt',
+            nomaneuver='Aucune manœuvre possible — autre zone', turnaround='Change de sens',
+            offroute='Hors trajet — recalcule',
             nopose='Position perdue — arrêt', arrived='Zone atteinte',
             enclosed='Aucun passage — attend que la voie se dégage',
             reached='Point atteint — attend un ordre', nearest='Au plus près du point demandé',
@@ -468,6 +578,14 @@ class Task:
         self.reverse_until = 0.0
         self.blocked_since = None  # sim stamp since which something stands just ahead
         self.silent = 0           # zero commands still to send after a stop
+        # Car-like robot (no turn on the spot): its route comes from car_planner.py.
+        self.car = worker.config.get('steering') == 'ackermann'
+        self.follower = None      # car: the route being followed (car.Follower)
+        self.route_goal = None    # car: (x, y) that route leads to
+        self.pause = 0            # car: driving cycles left to stay stopped before the other gear
+        self.anchor = None        # car: (robot time, x, y, direction) where it last made headway
+        self.way_blocked_since = None   # wall time since a moving object stands in its way
+        self.giveway_until = 0.0  # wall time until which it waits for a moving object
 
     def set_plan(self, status, goal=None, path=(), remaining=0.0):
         with self.lock:
@@ -549,6 +667,7 @@ class Explorer:
             task.manual = None
             task.set_plan('paused')
             task.silent = 15
+            task.follower = None      # a car sets off again on a route from where it stands
         return True
 
     def goto(self, robot, x, y):
@@ -570,6 +689,7 @@ class Explorer:
         # it was reached); held: why the robot now stays put, once it does.
         task.manual = dict(point=(x, y), target=[round(x, 2), round(y, 2), round(z, 2)],
                            goal=None, best=None, held=None)
+        task.follower = None      # a car drives to the point on a route made for it
         self.wake.set()
         return True
 
@@ -582,6 +702,7 @@ class Explorer:
         if task.manual is not None:
             task.manual = None
             task.arrived, task.best = 0, None
+            task.follower = None  # a car goes back to the zones on a route of its own
             self.wake.set()
         return True
 
@@ -596,6 +717,7 @@ class Explorer:
             task.manual = None       # the point had been picked on a map that is gone
             task.set_plan('waiting' if self.active else 'paused')
             task.arrived, task.best, task.history = 0, None, []
+            task.follower = None
         with self.lock:
             self.generation += 1
             self.memory, self.given_up, self.blocked, self.offsets, self.report = {}, [], [], {}, []
@@ -762,7 +884,20 @@ class Explorer:
                 task.arrived, task.best = 0, None
                 task.set_plan('arrived')
                 continue
-            path, length = route(grid, entry, goal, pose)
+            if task.car:
+                path = self.car_path(task, grid, entry['cost'], (gx, gy), goal, latest or pose)
+                if path is None:
+                    # No manoeuvre leads there: give the place up, as a zone that cannot be approached.
+                    if patrol:
+                        self.sweep[1][zone] = now
+                    else:
+                        self.given_up.append((gx, gy))
+                    task.arrived, task.best = 0, None
+                    task.set_plan('nomaneuver')
+                    continue
+                length = path_length(path)
+            else:
+                path, length = route(grid, entry, goal, pose)
             task.kind = 'patrol' if patrol else 'explore'
             task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
             if not patrol:
@@ -770,11 +905,86 @@ class Explorer:
         if generation == self.generation:
             self.publish(grid, zone_owner, active)
 
+    # --- Car-like robots: route ---------------------------------------------
+    def car_path(self, task, grid, cost, goal, goal_cell, pose):
+        """Path of a car-like robot to `goal` (x, y): the route it already follows while
+        that one still holds, else a new one. None when no manoeuvre leads there.
+        pose: (x, y, z, yaw, ...) of the middle of the robot."""
+        x, y, z, yaw = pose[:4]
+        opened = car_cost(grid, cost, x, y)
+        follower = task.follower
+        if follower is None or not self.route_holds(task, follower, goal, opened, grid):
+            follower = self.new_route(task, grid, opened, goal, goal_cell, (x, y, yaw))
+        if follower is None:
+            return None
+        path = [[round(x, 2), round(y, 2), round(z, 2)]]
+        for route_x, route_y, _, _ in follower.remaining_poses():
+            row, column = grid.index(route_x, route_y)
+            height = z
+            if grid.inside(row, column) and not np.isnan(grid.terrain[row, column]):
+                height = float(grid.terrain[row, column])
+            path.append([round(route_x, 2), round(route_y, 2), round(height, 2)])
+        return path
+
+    def route_holds(self, task, follower, goal, cost, grid):
+        """True while the route being followed still leads to the goal over free ground."""
+        shift = math.hypot(goal[0] - task.route_goal[0], goal[1] - task.route_goal[1])
+        if shift > CAR_ROUTE_GOAL_SHIFT_M:
+            return False
+        body_offsets = self.body_offsets(task)
+        car_map = CarMap(cost, None, grid.cell, grid.x0, grid.y0)
+        for route_x, route_y, route_yaw, _ in follower.remaining_poses():
+            if body_cost(car_map, route_x, route_y, route_yaw, body_offsets) is None:
+                return False
+        return True
+
+    def body_offsets(self, task):
+        """Centres of the circles that cover a car-like robot, in metres ahead of its rear
+        axle (`body_circles_m` of the robot). Without that setting: one circle at the
+        middle, or, when the scene keeps obstacles at the smaller `body_radius_m`, three
+        (rear axle, middle, front axle), since one such circle would not cover the body."""
+        settings = task.worker.config
+        circles = settings.get('body_circles_m')
+        if circles:
+            return tuple(circles)
+        axle_to_centre = settings.get('axle_to_centre_m', CAR_AXLE_TO_CENTRE_M)
+        if 'body_radius_m' in self.config:
+            return (0.0, axle_to_centre, 2 * axle_to_centre)
+        return (axle_to_centre,)
+
+    def new_route(self, task, grid, cost, goal, goal_cell, pose):
+        """Search a route from `pose` (x, y, yaw of the robot's middle) to `goal` and make
+        it the one the robot follows. Returns its follower, or None without a route."""
+        settings = task.worker.config
+        turn_radius = settings.get('turn_radius_m', CAR_TURN_RADIUS_M)
+        # the tightest arc of the chassis; the routes keep a margin to it for the corrections
+        full_lock_radius = settings.get('full_lock_radius_m', turn_radius)
+        axle_to_centre = settings.get('axle_to_centre_m', CAR_AXLE_TO_CENTRE_M)
+        x, y, yaw = pose
+        # distance of every cell to the goal, obstacles included: the guide of the search
+        to_goal, _ = dijkstra(cost, goal_cell)
+        car_map = CarMap(cost, to_goal, grid.cell, grid.x0, grid.y0)
+        axle_x, axle_y = car.rear_axle(x, y, yaw, axle_to_centre)
+        route = plan_route((axle_x, axle_y, yaw), goal, car_map, turn_radius, axle_to_centre,
+                           body_offsets_m=self.body_offsets(task))
+        task.follower = None
+        task.route_goal = None
+        if route is None or len(route) < 2:
+            return None
+        follower = car.Follower(route, full_lock_radius, axle_to_centre)
+        task.route_goal = goal
+        task.follower = follower
+        return follower
+
     def pursue(self, task, search, order, grid, pose, now):
         """Plan of a robot sent to a point by hand (`goto`): the way to the cell it can
         reach that is closest to that point. Once there, or when it has stopped
         getting closer, it stays where it is until it is told otherwise."""
         config, (x, y) = self.config, order['point']
+        if order['held'] != 'reached' and self.closer_cell_open(search, grid, order):
+            # The point lay beyond the map when the robot stopped: the map has grown since.
+            order['held'] = None
+            order['best'] = None
         if order['held']:
             task.set_plan(order['held'])
             return
@@ -787,7 +997,7 @@ class Explorer:
             order['goal'], order['best'] = (gx, gy), (travel, clock)   # another cell to aim at: patience starts again
         elif travel < order['best'][0]-0.5:
             order['best'] = (travel, clock)
-        if math.hypot(gx-pose[0], gy-pose[1]) < config['goto_tolerance_m']+0.15:
+        if self.at_the_point(task, (gx, gy), pose):
             # As close as the map allows: on the point, or beside what stands on it.
             order['held'] = 'reached' if math.hypot(gx-x, gy-y) < config['goto_tolerance_m']+grid.cell else 'nearest'
         elif clock-order['best'][1] > config['patience_s']:
@@ -795,9 +1005,52 @@ class Explorer:
         if order['held']:
             task.set_plan(order['held'])
             return
-        path, length = route(grid, search, goal, pose)
         task.kind = 'goto'
+        if task.car:
+            if task.follower is not None and task.route_goal != (gx, gy):
+                # A route to a zone is kept while its goal moves a little. A point given by
+                # hand is where the robot must stand: another cell, another route.
+                task.follower = None
+            path = self.car_path(task, grid, search['cost'], (gx, gy), goal, latest or pose)
+            if path is None:
+                # No manoeuvre leads there on this map: the next one may open a way, and
+                # the patience above ends the wait.
+                task.set_plan('nomaneuver')
+                return
+            length = path_length(path)
+        else:
+            path, length = route(grid, search, goal, pose)
         task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
+
+    def closer_cell_open(self, search, grid, order):
+        """True when a robot sent to a point by hand stopped short of it (the cell it drove
+        to, order['goal']), and the map now has a cell it can reach that is clearly closer
+        to the point: the place beyond was not mapped yet when it stopped."""
+        if order['held'] is None or order['goal'] is None:
+            return False
+        x, y = order['point']
+        cell = reachable_near(search['dist'], grid, x, y)
+        if cell is None:
+            return False
+        cell_x, cell_y = grid.world(*cell)
+        held_x, held_y = order['goal']
+        open_gap = math.hypot(cell_x - x, cell_y - y)
+        held_gap = math.hypot(held_x - x, held_y - y)
+        return open_gap < held_gap - GOTO_RESUME_M
+
+    def at_the_point(self, task, goal, pose):
+        """True when a robot sent to a point by hand is on the cell `goal` (x, y) it was
+        driving to. A car-like robot is also there once it has driven the whole route that
+        ends on that cell: it cannot shuffle sideways to gain the last centimetres."""
+        gap = math.hypot(goal[0] - pose[0], goal[1] - pose[1])
+        if gap < self.config['goto_tolerance_m'] + ARRIVAL_SLACK_M:
+            return True
+        follower = task.follower
+        if not task.car or follower is None:
+            return False
+        if not follower.arrived:
+            return False
+        return task.route_goal == goal
 
     def rounds(self, searches, chosen, grid, poses, now):
         """Rounds: a robot left without a zone goes where nobody has looked for longest.
@@ -938,6 +1191,10 @@ class Explorer:
         that this program is not driving is left to whoever else commands it."""
         with task.lock:
             task.driver_status = status
+        # A car told to wait has not failed to move. Without this, a wait longer than
+        # CAR_STUCK_S (a person passing) read as "stuck" when it set off again: a false
+        # obstacle ahead of it for three minutes, and its route dropped.
+        task.anchor = None
         if task.silent > 0:
             self.send(task, 0.0, 0.0)
             task.silent -= 1
@@ -970,13 +1227,18 @@ class Explorer:
             with other.state_lock:
                 if other.pose:
                     fleet.append(other.pose[:2])
+        direction = self.travel_direction(task)
+        in_the_way = False
         for other in self.workers.values():
             with other.state_lock:
                 moving = [o for o in other.objects if o['moving']]
-            for item in moving:
-                if math.hypot(item['x']-x, item['y']-y) < 2.5 and \
-                        all(math.hypot(item['x']-fx, item['y']-fy) > 1.5 for fx, fy in fleet):
-                    return self.halt(task, 'giveway')
+            if moving_in_the_way(moving, (x, y, yaw), direction, fleet):
+                in_the_way = True
+        if self.give_way(task, in_the_way, time.monotonic()):
+            return self.halt(task, 'giveway')
+
+        if task.car:
+            return self.drive_car(task, pose, scan, dt)
 
         # Pure pursuit: aim at the point of the path one lookahead away.
         points = np.asarray(path)[:, :2]
@@ -1052,3 +1314,114 @@ class Explorer:
         previous = task.command[0]
         linear = min(linear, previous+1.5*dt) if linear > previous else linear
         self.send(task, linear, angular)
+
+    # --- Car-like robots: driving -------------------------------------------
+    def give_way(self, task, in_the_way, now):
+        """True while the robot waits for a moving object in its way. The tracker flags a
+        still object as moving now and then (people sitting, a stand: 2 Dec 2026), and the
+        Patrol stopped and set off every 0.3 s: an object counts once it has stayed in the
+        way GIVEWAY_CONFIRM_S, and the robot sets off GIVEWAY_HOLD_S after it has gone.
+        The returns right ahead still stop it at once (car_blocked)."""
+        if not in_the_way:
+            task.way_blocked_since = None
+            return now < task.giveway_until
+        if task.way_blocked_since is None:
+            task.way_blocked_since = now
+        if now - task.way_blocked_since >= GIVEWAY_CONFIRM_S:
+            task.giveway_until = now + GIVEWAY_HOLD_S
+        return now < task.giveway_until
+
+    def travel_direction(self, task):
+        """FORWARD or REVERSE: the gear of the leg a car-like robot is on; the other robots
+        always drive forwards."""
+        follower = task.follower
+        if not task.car or follower is None:
+            return FORWARD
+        return follower.gear_after(follower.reached)
+
+    def car_halt(self, task, status=None):
+        task.anchor = None
+        return self.halt(task, status)
+
+    def drive_car(self, task, pose, scan, dt):
+        """Driving of a car-like robot: it follows its route (car.py) in the gear the
+        route asks for, and never turns at rest. Called by `drive` once the robot is known
+        to be fit to move: fresh pose, fresh scan, nothing moving close by."""
+        x, y, _, yaw, stamp, _ = pose
+        follower = task.follower
+        if follower is None:
+            return self.car_halt(task)             # the planner has not given a route yet
+        if task.pause > 0:
+            task.pause -= 1
+            return self.car_halt(task, 'turnaround')
+        settings = task.worker.config
+        reverse_speed = settings.get('reverse_speed_mps', CAR_REVERSE_SPEED_MPS)
+        speed = self.config['speed_mps']
+        linear, angular, state = follower.follow(x, y, yaw, speed, reverse_speed, dt)
+        if state == 'off_route':
+            task.follower = None                   # the next plan starts from where the robot is
+            return self.car_halt(task, 'offroute')
+        if state == 'arrived':
+            return self.car_halt(task)
+        if state == 'turnaround':
+            task.pause = CAR_TURNAROUND_CYCLES
+            return self.car_halt(task, 'turnaround')
+        direction = FORWARD
+        if linear < 0:
+            direction = REVERSE
+        if self.car_blocked(task, scan, pose, direction, linear):
+            return self.car_halt(task, 'blocked')
+        if self.car_stuck(task, stamp, x, y, yaw, direction):
+            return self.car_halt(task, 'stuck')
+        with task.lock:
+            task.driver_status = None
+        up_step = CAR_ACCELERATION_MPS2 * dt
+        down_step = CAR_DECELERATION_MPS2 * dt
+        sent = car.ramp(task.command[0], linear, up_step, down_step)
+        # the same arc at the speed really sent: the yaw rate follows the speed
+        self.send(task, sent, angular * sent / linear)
+
+    def car_blocked(self, task, scan, pose, direction, linear):
+        """True when returns of the live scan stand where the robot is about to drive,
+        ahead or behind according to its gear. When that lasts, the place is marked: the
+        route no longer holds and the next one goes around."""
+        if len(scan) < 16:
+            return False
+        x, y, z, yaw, stamp, _ = pose
+        cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
+        ground_z = float(task.worker.cache.ground_at([[x, y]], 3.0)[0])
+        if math.isnan(ground_z):
+            ground_z = z - 0.3
+        radius = self.config['robot_radius_m']
+        reach = radius + 0.3 + 0.6 * abs(linear)
+        hits = returns_in_the_way(cloud, ground_z, (x, y, yaw), direction,
+                                  radius - 0.1, reach, radius - 0.1)
+        if len(hits) < 3:
+            task.blocked_since = None
+            return False
+        if task.blocked_since is None:
+            task.blocked_since = stamp
+        if stamp - task.blocked_since > BLOCKED_AFTER_S:
+            expiry = time.monotonic() + blocked_memory_s(hits)
+            self.blocked.append((float(hits[:, 0].mean()), float(hits[:, 1].mean()), 0.4, expiry))
+            task.blocked_since = None
+        return True
+
+    def car_stuck(self, task, stamp, x, y, yaw, direction):
+        """True when the robot has been told to move one way for CAR_STUCK_S seconds of its
+        own clock and has not. The place it was heading for is marked and its route
+        dropped: the next one starts from here, backwards if that is the way out."""
+        anchor = task.anchor
+        made_headway = True
+        if anchor is not None and anchor[3] == direction and stamp >= anchor[0]:
+            made_headway = math.hypot(x - anchor[1], y - anchor[2]) > CAR_STUCK_TRAVEL_M
+        if made_headway:
+            task.anchor = (stamp, x, y, direction)
+            return False
+        if stamp - anchor[0] < CAR_STUCK_S:
+            return False
+        ahead = 0.7 * direction
+        expiry = time.monotonic() + 180
+        self.blocked.append((x + ahead * math.cos(yaw), y + ahead * math.sin(yaw), 0.5, expiry))
+        task.follower = None
+        return True

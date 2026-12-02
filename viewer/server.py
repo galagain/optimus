@@ -1,11 +1,17 @@
-"""Full-scan receiver (ROS 2 and Zenoh robots) with a spatial dynamic cache and binary UI.
+"""Full-scan receiver (ROS 2 and Zenoh robots, the demo) with a spatial dynamic cache and binary UI.
 
 Read-only, except for the robots that robots.json opens to exploration
 (exploration/explore.py).
 
-With `"host": "0.0.0.0"` the site is open to the local network. Only the machine
-that runs it may command (start, stop, reset, send a robot to a point): the others are spectators, and
-receive lighter clouds (viewer.stream_worker.LIGHT_*) and no camera picture.
+With `"host": "0.0.0.0"` the site is open to the local network. The machine that
+runs it may command (start, stop, reset, send a robot to a point), and so may the addresses listed in the
+OPTIMUS_OPERATORS environment variable (the operator's laptop, when the site runs
+on a robot computer without a screen). The others are spectators. Every machine
+but the one that runs the site receives lighter clouds (viewer.stream_worker.LIGHT_*)
+and no camera picture.
+
+The semantic view (POST /api/semantic) runs a neural network on the processor of this
+machine at each request: it is for those who may command, never for a spectator.
 
 Three scenes, switched while running (POST /api/scene): "live", the robots of
 robots.json; "demo", the synthetic district of robots.demo.json; "camp", the
@@ -24,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import project
 from exploration.explore import Explorer
 from surveillance.watch import Watch
+from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
@@ -41,6 +48,12 @@ WATCH = None       # and, if the scene has a post to guard, the watch around it
 SCENE_LIST = []    # the scenes offered to the page
 POOL = None
 SWITCH = threading.Lock()
+# Addresses of the network that may command, separated by spaces or commas. Empty: only
+# the machine that runs the site.
+OPERATORS = frozenset(os.environ.get('OPTIMUS_OPERATORS', '').replace(',', ' ').split())
+PACKED_LAYERS = ('map', 'scan')   # clouds sent packed to the other machines (viewer/light.py)
+SEMANTIC_GZIP_LEVEL = 1           # the fastest, as for the other answers
+REMOTE_EXPLORE_EVERY = 2          # they get one exploration map in two (5 before gzip)
 
 
 def connect(configs, pool):
@@ -70,12 +83,13 @@ def connect(configs, pool):
                     ros = ros_source.start()
                     SOURCES.append(ros)
                 worker.lookup = ros.lookup
-                ros.attach(config, worker)
+                worker.source = ros.attach(config, worker)
         except Exception as error:
             # A robot that cannot be reached stays listed with its reason; the
             # others keep running.
             if isinstance(error, ImportError) and error.name == 'rclpy':
-                error = 'ROS 2 absent ici — lancer ./start.sh (Docker) pour ce robot'
+                error = ('ROS 2 absent ici — lancer ./start.sh (Docker) pour ce robot, ou le '
+                         'conteneur « optimus » du Patrol')
             worker.error = f'Source indisponible : {error}'[:250]
             print(f"{config['id']} : {worker.error}", flush=True)
     return WORKERS, SOURCES
@@ -144,28 +158,38 @@ class Handler(BaseHTTPRequestHandler):
         peer = self.client_address[0]
         return peer in ('127.0.0.1', '::1', '::ffff:127.0.0.1') or peer == self.connection.getsockname()[0]
 
+    def may_command(self):
+        """The machine that runs the viewer, or an operator named in OPTIMUS_OPERATORS."""
+        if self.local():
+            return True
+        return self.client_address[0] in OPERATORS
+
     def do_GET(self):
         path = self.path.split('?')[0]
         headers = {}
+        # `spectator`: another machine, which gets the lighter data, operator or not.
         spectator = not self.local()
+        accepts_gzip = 'gzip' in self.headers.get('Accept-Encoding', '')
+        already_gzip = False
         WORKERS, EXPLORER, WATCH, scene = (globals()[name] for name in ('WORKERS', 'EXPLORER', 'WATCH', 'SCENE'))   # one scene per request
         if path == '/api/state':
             exploration = EXPLORER.status()
-            if spectator:      # the exploration map is renewed one time in five for spectators
-                exploration['map_version'] -= exploration['map_version'] % 5
+            if spectator:      # the exploration map is renewed less often for spectators
+                exploration['map_version'] -= exploration['map_version'] % REMOTE_EXPLORE_EVERY
             data = json.dumps(dict(robots=[worker.status(light=spectator) for worker in WORKERS.values()],
                                    exploration=exploration, watch=WATCH.status() if WATCH else None,
-                                   viewer=dict(local=not spectator), scene=scene,
+                                   viewer=dict(local=self.may_command(), light=spectator), scene=scene,
                                    scenes=SCENE_LIST),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
         elif path == '/api/explore/map':
             data, version = EXPLORER.binary()
-            headers = {'X-Version': str(version-version % 5 if spectator else version)}
+            headers = {'X-Version': str(version-version % REMOTE_EXPLORE_EVERY if spectator else version)}
             content_type = 'application/octet-stream'
         elif path.startswith('/api/camera/') or (path.startswith('/api/cloud/') and path.endswith('/rgb')):
             # What a robot's camera sees (RGB bytes, shrunk), or its map painted with it
             # (x, y, z, packed colour). Asking keeps the images coming for a few seconds.
+            # Only on the machine that runs the site: raw pictures are too heavy for a network.
             parts = path.split('/')
             camera = getattr(getattr(WORKERS.get(parts[3]), 'source', None), 'camera', None)
             if camera is None or spectator:
@@ -191,8 +215,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) != 5 or parts[3] not in WORKERS or parts[4] not in ('map','scan','elevation'):
                 self.send_error(404)
                 return
-            data, version, epoch = WORKERS[parts[3]].binary(parts[4], light=spectator)
-            headers = {'X-Version':str(version),'X-Epoch':str(epoch)}
+            worker = WORKERS[parts[3]]
+            layer = parts[4]
+            if spectator and accepts_gzip and layer in PACKED_LAYERS:
+                data, origin, version, epoch = worker.packed(layer)
+                headers = packed_headers(origin)
+                already_gzip = True
+            else:
+                data, version, epoch = worker.binary(layer, light=spectator)
+            headers['X-Version'] = str(version)
+            headers['X-Epoch'] = str(epoch)
             content_type = 'application/octet-stream'
         elif path in ('/', '/app.js', '/style.css', '/cloud_renderer.js'):
             name = 'index.html' if path == '/' else path[1:]
@@ -202,9 +234,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        # Binary floats avoid JSON conversion and are already compact. Compress
-        # only text, off the reception and inference paths.
-        compressed = ('gzip' in self.headers.get('Accept-Encoding','') and content_type != 'application/octet-stream')
+        # Binary floats avoid JSON conversion and are already compact: on the machine that
+        # runs the site, only text is compressed, off the reception and inference paths.
+        # Another machine is behind a network: its binary data is compressed too.
+        is_text = content_type != 'application/octet-stream'
+        compressed = accepts_gzip and not already_gzip and (is_text or spectator)
         if compressed:
             data = gzip.compress(data,compresslevel=1)
         self.send_response(200)
@@ -212,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('Vary','Accept-Encoding')
         self.send_header('Content-Length',str(len(data)))
-        if compressed:
+        if compressed or already_gzip:
             self.send_header('Content-Encoding','gzip')
         for key,value in headers.items():
             self.send_header(key,value)
@@ -224,14 +258,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """/api/explore {"action": "start" | "stop" | "reset"}, {"action": "goto", "robot": id, "x": m, "y": m},
-        {"action": "release", "robot": id} and /api/scene {"scene": "live" | "demo" | "camp"}.
-        Only from the machine that runs the viewer."""
+        {"action": "release", "robot": id}, /api/scene {"scene": "live" | "demo" | "camp"} and
+        /api/semantic {"robot": id, "since": revision the page has}.
+        Only from the machine that runs the viewer, or from an operator's address."""
         path = self.path.split('?')[0]
         if path not in ('/api/explore', '/api/scene', '/api/semantic'):
             self.send_error(404)
             return
-        if not self.local():
-            self.send_error(403, 'Only the machine running the viewer may command')
+        if not self.may_command():
+            self.send_error(403, 'Only the machine running the viewer or an operator may command')
             return
         # A page from another site cannot send JSON here without a preflight we never grant.
         if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
@@ -275,7 +310,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def semantic_response(self, worker, camera, since):
-        # UTF-8 metadata (palette and indexed PNG), followed by XYZ + class ID float32 rows.
+        """Answer of /api/semantic: UTF-8 JSON (state, legend, the mask as an indexed
+        PNG), then the semantic cloud; X-Metadata-Bytes is the length of the JSON."""
         epoch = worker.epoch
         try:
             meta, cloud = camera.semantic_result(since)
@@ -284,16 +320,27 @@ class Handler(BaseHTTPRequestHandler):
         if WORKERS.get(worker.config['id']) is not worker or worker.epoch != epoch:
             meta, cloud = dict(status='Carte réinitialisée…', reset=True), b''
         meta['epoch'] = epoch
+        # On the machine of the site: float32 rows (x, y, z, class), as upstream. Elsewhere
+        # the answer crosses a network: fewer points, 16-bit counts, and gzip on the whole.
+        light = not self.local() and 'gzip' in self.headers.get('Accept-Encoding', '')
+        if light and cloud:
+            thinned = thin_cloud(cloud, SEMANTIC_POINTS_MOST)
+            cloud, origin = pack_counts(thinned)
+            meta['packed'] = dict(origin=origin, step=STEP_M)
         header = json.dumps(meta, ensure_ascii=False).encode()
+        data = header + cloud
+        if light:
+            data = gzip.compress(data, compresslevel=SEMANTIC_GZIP_LEVEL)
         self.send_response(200)
         self.send_header('Content-Type', 'application/octet-stream')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Metadata-Bytes', str(len(header)))
-        self.send_header('Content-Length', str(len(header) + len(cloud)))
+        self.send_header('Content-Length', str(len(data)))
+        if light:
+            self.send_header('Content-Encoding', 'gzip')
         self.end_headers()
         try:
-            self.wfile.write(header)
-            self.wfile.write(cloud)
+            self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass
 

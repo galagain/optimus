@@ -16,9 +16,14 @@ python3 -m unittest tests.test_cache.CacheTests.test_window_is_bounded_in_second
 | `test_elevation.py` | Carte d'élévation, correction du sol par le terrain établi, végétation basse, suivi d'objets |
 | `test_consistency.py` | Recalage d'un scan sur la carte, correction d'un saut de repère, scan aberrant isolé, carte reconstruite quand rien ne s'accroche, carte d'un robot recalée sur celle d'un autre |
 | `test_explore.py` | Plus court chemin, classes de la carte de traversabilité, frontières et zones, partage entre deux robots, ordre donné à la main (contourner un mur jusqu'au point, s'approcher au plus près d'un point inaccessible, abandonner, rendre le robot à la flotte), évidence d'obstacle qui s'efface |
-| `test_camera.py` | Décodage des messages image et calibration, projection sténopé, carte de couleurs |
+| `test_car.py` | Robot voiture : arcs, trajets qui respectent le rayon de braquage et restent sur le terrain libre, sortie d'un cul-de-sac en marche arrière, conduite sans rotation à l'arrêt, arrêt hors trajet, obstacle cherché dans le sens de la marche |
+| `test_car_orders.py` | Robot voiture envoyé à un point à la main : contourner un mur jusqu'au point et y rester, nouveau trajet pour un autre point, pour une autre cellule ou après un ordre annulé, abandon quand aucune manœuvre n'y mène |
+| `test_camera.py` | Caméra : un point projeté dans l'image, avec la distorsion des Axis et sans repli au bord ; les vrais fichiers de calibration du Patrol (un point du sol 5 m devant le robot tombe dans l'image de la caméra avant, près de sa colonne du milieu) ; `camera_info` vide ou d'un autre modèle refusé ; images demandées seulement après une requête, retard des images, repère ou date qui ne correspondent pas, JPEG décodé seulement pour les couleurs, image d'une autre taille que la calibration ; carte de couleurs par voxel |
+| `test_zenoh_camera.py` | Caméra d'un robot Zenoh : décodage des messages image et calibration (avec ou sans distorsion), pose de la caméra lue une fois dans les transformations |
+| `test_semantic.py` | Vue sémantique : masque et classes reportées sur les points, une inférence par requête, seconde requête qui n'attend pas, carte remise à zéro, raison donnée quand rien n'est classé ; PNG du masque ; nuage réduit et compacté pour une autre machine ; avec onnxruntime et les poids (sautés sinon) : une vraie inférence, jamais deux à la fois |
 | `test_watch.py` | Surveillance : deux robots, un seul contact ; allié par sa balise, ennemi après observation ; ni les robots ni les objets bas ou immobiles ; contact perdu puis oublié ; alerte ; la forêt de la démo 2 (chemins libres, simulateur rapide identique au lent, houppiers jamais pris pour du sol) ; rondes |
 
-`reference.py` contient des versions Python simples de code natif, pour comparer.
 `test_consistency.py` simule de vrais scans dans la petite cour de la démo et dure
 environ une minute à lui seul.
+
+`reference.py` contient des versions Python simples de code natif, pour comparer.

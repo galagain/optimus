@@ -1,0 +1,110 @@
+{
+  "host": "127.0.0.1",
+  "port": 8091,
+  "robots": [
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-a",
+      "name": "Démo · Alpha",
+      "color": "#ffb454",
+      "start": [
+        -6,
+        -1,
+        180
+      ],
+      "steering": "ackermann",
+      "turn_radius_m": 1.6,
+      "full_lock_radius_m": 1.35,
+      "axle_to_centre_m": 0.325,
+      "reverse_speed_mps": 0.25
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-b",
+      "name": "Démo · Bravo",
+      "color": "#9ba6ff",
+      "start": [
+        6,
+        1,
+        0
+      ],
+      "steering": "ackermann",
+      "turn_radius_m": 1.6,
+      "full_lock_radius_m": 1.35,
+      "axle_to_centre_m": 0.325,
+      "reverse_speed_mps": 0.25
+    },
+    {
+      "source": "demo",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "cache_radius_m": 30,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "drive": true,
+      "explore": true,
+      "scene": "campus",
+      "id": "demo-c",
+      "name": "Démo · Charlie",
+      "color": "#65e5c4",
+      "start": [
+        0,
+        -6,
+        -90
+      ],
+      "steering": "ackermann",
+      "turn_radius_m": 1.6,
+      "full_lock_radius_m": 1.35,
+      "axle_to_centre_m": 0.325,
+      "reverse_speed_mps": 0.25
+    }
+  ],
+  "ground_workers": 3,
+  "exploration": {
+    "speed_mps": 0.5,
+    "radius_m": 80,
+    "autostart": true,
+    "robot_radius_m": 0.65,
+    "safety_m": 0.25
+  }
+}

@@ -1,6 +1,6 @@
 """Loss-accounted reception, parallel ground preparation and ordered cache updates.
 
-The worker is independent from the transport: a source (ROS 2 or Zenoh) hands it
+The worker is independent from the transport: a source (ROS 2, Zenoh or the demo) hands it
 `Scan` objects and a `lookup(target, source, stamp)` giving the pose at scan time.
 """
 from collections import deque
@@ -16,12 +16,13 @@ from perception.consistency import Monitor, describe
 from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
+from viewer.light import pack_cloud
 
 
 # What a viewer elsewhere on the network receives, so that a few spectators on
 # Wi-Fi do not saturate it: the map capped and renewed slowly, the scan thinned.
 LIGHT_MAP_POINTS = 150000
-LIGHT_MAP_PERIOD_S = 8.0
+LIGHT_MAP_PERIOD_S = 3.0      # 8 s before the clouds were packed (viewer/light.py)
 LIGHT_SCAN_STRIDE = 3
 
 
@@ -33,20 +34,68 @@ def carry(move, points, rotation, origin, pose):
     return points @ turn.T+shift, turn @ rotation, turn @ origin+shift, [*position.tolist(), yaw]
 
 
+def beyond_range(sensor, min_range_m):
+    """The points of a scan (sensor frame) at least `min_range_m` from the sensor. The
+    Patrol's lidar hangs over the robot and sees its own body: the same limit as its
+    odometry (min_range of patrol_sensors/config/rko_lio.yaml)."""
+    distance = np.linalg.norm(sensor, axis=1)
+    return sensor[distance >= min_range_m]
+
+
+def camera_status(camera, light):
+    """What the page is told about a robot's colour camera. Its pictures and the map
+    painted with them stay on the machine that runs the site ("supported"): raw images
+    are too heavy for the robot's WiFi. The semantic view sends a small mask and a packed
+    cloud, so a viewer on the network may have it."""
+    if camera is None:
+        return dict(supported=False, semantic=False)
+    if light:
+        return dict(supported=False, semantic=True)
+    status = camera.status()
+    status['semantic'] = True
+    return status
+
+
+def robot_middle(base_rotation, position, base_to_centre_m):
+    """Position of the middle of the robot, `base_to_centre_m` ahead of its base frame.
+    The Patrol's base_link is under its rear axle; the map and the exploration place a
+    robot by the middle of its body."""
+    forward = np.asarray(base_rotation)[:, 0]
+    return np.asarray(position) + base_to_centre_m * forward
+
+
+def ground_under_sensor(origin, config):
+    """Height of the ground under the robot, from where the sensor is mounted
+    (`sensor_height_m` above the ground), or None for a robot without that setting: the
+    ground detection then guesses it from the scan."""
+    sensor_height_m = config.get('sensor_height_m')
+    if sensor_height_m is None:
+        return None
+    return float(origin[2]) - sensor_height_m
+
+
 def calculate_ground(points, origin, config):
-    """Ground mask of one scan. `ground_method`: "terrain" (default, robust to
-    slopes and sparse scans) or "stage" (PCA normals and angular votes of the report)."""
+    """Ground mask of one scan, and the time it took in ms. `ground_method`: "terrain"
+    (default, robust to slopes and sparse scans) or "stage" (PCA normals and angular
+    votes of the report)."""
     start = time.monotonic()
     if config.get('ground_method', 'terrain') == 'stage':
         from perception.stage.ground import ground_mask
         mask = ground_mask(points, origin, passes=config.get('ground_passes', 5),
             repetitions=config.get('ground_repetitions', 5),
             angle_deg=config.get('ground_angle_deg', 5))
-    else:
-        from perception.terrain_ground import terrain_ground
-        mask = terrain_ground(points, origin, max_slope_deg=config.get('ground_max_slope_deg', 30),
-            tolerance=config.get('ground_tolerance_m', 0.15),
-            vegetation=config.get('ground_vegetation_m', 0.35))
+        return mask, (time.monotonic()-start)*1000
+    from perception.terrain_ground import NO_RISE_LIMIT_DEG, terrain_ground
+    seed = ground_under_sensor(origin, config)
+    # Limits of a robot that drives on a man-made floor (the Patrol in a hall). Without
+    # these keys none applies: the outdoor scenes keep following hills.
+    max_rise_deg = config.get('ground_max_rise_deg', NO_RISE_LIMIT_DEG)
+    rise_margin_m = config.get('ground_rise_margin_m', 0.0)
+    floor_band_m = config.get('ground_floor_band_m', 0.0)
+    mask = terrain_ground(points, origin, max_slope_deg=config.get('ground_max_slope_deg', 30),
+        tolerance=config.get('ground_tolerance_m', 0.15),
+        vegetation=config.get('ground_vegetation_m', 0.35), seed=seed,
+        max_rise_deg=max_rise_deg, rise_margin_m=rise_margin_m, floor_band_m=floor_band_m)
     return mask, (time.monotonic()-start)*1000
 
 
@@ -75,8 +124,9 @@ class RobotWorker:
         self.frame_lock = threading.Lock()
         self.integrated = 0      # scans in the map since it was last rebuilt
         self.notice = None       # (text, wall time) of the last correction, for the viewer
-        self.camera_error = ''
         self.light = None        # (map bytes, elevation bytes, version, epoch, wall time) for remote viewers
+        self.packed_lock = threading.Lock()
+        self.packed_clouds = {}  # layer -> (gzip bytes, origin, version, epoch), viewer/light.py
         restore = config.get('restore_geometry')
         if restore:
             path = project.ROOT / restore
@@ -156,7 +206,12 @@ class RobotWorker:
     def transform(self, scan):
         rotation, origin = self.lookup(self.config['frame'], scan.frame, scan.stamp)
         base_rotation, position = self.lookup(self.config['frame'], self.config['base_frame'], scan.stamp)
+        base_to_centre_m = self.config.get('base_to_centre_m', 0.0)
+        position = robot_middle(base_rotation, position, base_to_centre_m)
         sensor = scan.load()
+        min_range_m = self.config.get('min_range_m', 0.0)
+        if min_range_m > 0.0:
+            sensor = beyond_range(sensor, min_range_m)
         x,y,degrees = self.config.get('alignment',[0,0,0])
         angle = math.radians(degrees)
         c,s = math.cos(angle),math.sin(angle)
@@ -177,6 +232,8 @@ class RobotWorker:
         angle = math.radians(degrees)
         c, s = math.cos(angle), math.sin(angle)
         alignment = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        base_to_centre_m = self.config.get('base_to_centre_m', 0.0)
+        position = robot_middle(base_rotation, position, base_to_centre_m)
         position = alignment @ np.asarray(position)+np.array([x, y, 0])
         yaw = math.atan2(base_rotation[1, 0], base_rotation[0, 0])+angle
         frame = self.frame
@@ -319,11 +376,11 @@ class RobotWorker:
             self.integrated += 1
             # While its camera is being watched, the scan takes the colours of the picture.
             camera = getattr(self.source, 'camera', None)
-            if camera is not None and camera.subscribers:
+            if camera is not None and camera.receiving:
                 try:
                     camera.paint(sensor, points, lidar, stamp)
-                except Exception as error:      # no camera pose yet, odd image: the map does not depend on it
-                    self.camera_error = str(error)[:120]
+                except Exception as error:      # odd image: the map does not depend on it
+                    camera.problem = str(error)[:120]
             objects = self.tracker.step(points, labels, stamp, self.cache.ground_at, origin[:2])
         packed = np.empty((len(points),4),dtype=np.float32)
         packed[:,:3] = points
@@ -419,9 +476,7 @@ class RobotWorker:
             age = None if self.source_received_at is None else round(now-self.source_received_at,2)
             notice = self.notice[0] if self.notice and now-self.notice[1] < 20 else None
             shift, turn, lift = describe(self.frame)
-            camera = getattr(self.source, 'camera', None)
-            # Pictures stay on the machine that runs the viewer: never across the network.
-            camera = camera.status() if camera and not light else dict(supported=False)
+            camera = camera_status(getattr(self.source, 'camera', None), light)
             return dict(id=self.config['id'], name=self.config['name'], color=self.config['color'],
                 aligned=self.config.get('aligned',False), frame=self.config['frame'],
                 epoch=self.epoch, reset_count=self.reset_counter, age=age, pose=self.pose, error=self.error,
@@ -436,6 +491,21 @@ class RobotWorker:
                                voxel_m=self.cache.voxel, prediction_voxel_m=self.cache.prediction_voxel,
                                history_seconds=self.cache.history_seconds,
                                history_max_scans=self.cache.window, latch_labels=self.cache.latch))
+
+    def packed(self, layer):
+        """The map or the scan as a remote viewer gets it, packed (viewer/light.py):
+        (gzip bytes, origin, version, epoch). Packed once per version, however many
+        viewers ask for it."""
+        data, version, epoch = self.binary(layer, light=True)
+        with self.packed_lock:
+            kept = self.packed_clouds.get(layer)
+        if kept is not None and kept[2] == version and kept[3] == epoch:
+            return kept
+        body, origin = pack_cloud(data)
+        fresh = (body, origin, version, epoch)
+        with self.packed_lock:
+            self.packed_clouds[layer] = fresh
+        return fresh
 
     def binary(self, layer, light=False):
         if light and layer in ('map', 'elevation'):

@@ -23,6 +23,16 @@ a terrain profile instead of individual points with PCA normals:
 
 The PCA normals of the report need dense neighbourhoods; on a 32-beam scan the
 30 nearest neighbours lie on one or two rings and the normal is undefined.
+
+Two optional limits, for a robot that knows its mounting height (`seed`) and drives on a
+man-made floor (the Patrol in a hall; off by default, the outdoor scenes follow hills):
+
+6. `max_rise_deg`, `rise_margin_m`: the ground stays within `rise_margin_m` of the plane
+   under the robot, plus what a tilt of `max_rise_deg` adds with the distance. Step 2 alone
+   cannot tell an object from a hill where the sensor sees no ground: before its first
+   floor ring, between two rings, beyond the last one (see within_rise);
+7. `floor_band_m`: a point this close to the terrain profile stays ground even when its
+   column holds a body. On a floor the "foot of an object" of step 5 is the floor itself.
 """
 import math
 import warnings
@@ -32,6 +42,7 @@ FIRST_RANGE = 0.6
 GROWTH = 1.07
 BINS = 76           # FIRST_RANGE * GROWTH**BINS ≈ 100 m
 COLUMN = 0.2
+NO_RISE_LIMIT_DEG = 90.0    # `max_rise_deg` from this value on: the ground rises freely
 
 
 def beam_spacing(sector, elevation, default=math.radians(2.0)):
@@ -43,8 +54,47 @@ def beam_spacing(sector, elevation, default=math.radians(2.0)):
     return float(np.median(step)) if len(step) >= 50 else default
 
 
+def within_rise(height, radius, seed, max_rise_deg, rise_margin_m):
+    """Which returns lie close enough to the plane under the robot to be ground.
+
+    A lidar mounted `h` above the floor sees no floor closer than where its lowest beam
+    lands (the Patrol's: 2.8 m), then one ring a beam, then nothing beyond the last ring
+    (14 m). What a beam meets elsewhere stands on the floor: a box under the lowest beam, a
+    rack between two rings, a wall far away. A slope test accepts each of them as a hill,
+    since one return says nothing about what lies under it. The mounting height does: the
+    floor is the plane `seed`, give or take `rise_margin_m` (noise of the sensor, of the
+    mounting height) plus the tilt `max_rise_deg` between that plane and the real floor.
+    Returns under the plane are refused the same way: a shiny floor mirrors the walls.
+    """
+    tilt = math.tan(math.radians(max_rise_deg))
+    limit = rise_margin_m + tilt*radius
+    rise = height - seed
+    return np.abs(rise) <= limit
+
+
+def lowest_allowed(order, cell, allowed):
+    """(cells, index of the lowest allowed return of each of them).
+
+    `order` lists the returns cell after cell, lowest first, so the first allowed return
+    of a cell is its ground candidate. Dropping the cells whose lowest return is refused
+    would not do: under a shiny floor that return is a reflection, and whole sectors would
+    be left without any candidate, so without ground.
+    """
+    candidates = order[allowed[order]]
+    cells, first = np.unique(cell[candidates], return_index=True)
+    return cells, candidates[first]
+
+
+def candidate_grid(cells, values, sectors):
+    """Polar grid (sectors x range bins) with `values` in `cells` and NaN elsewhere."""
+    grid = np.full((sectors, BINS), np.nan)
+    grid.flat[cells] = values
+    return grid
+
+
 def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_deg=2.0,
-                   vegetation=0.35, skipped_beams=2.6):
+                   vegetation=0.35, skipped_beams=2.6, seed=None,
+                   max_rise_deg=NO_RISE_LIMIT_DEG, rise_margin_m=0.0, floor_band_m=0.0):
     count = len(points)
     mask = np.zeros(count, dtype=bool)
     if count < 50:
@@ -74,7 +124,21 @@ def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_de
     near = low_r < 5.0
     if near.sum() < 5:
         return mask
-    seed = float(np.median(low_z[near]))  # ground under the robot
+    # Height of the ground under the robot. Without `seed`, the median of the lowest
+    # returns within 5 m. A sensor mounted high sees no ground that close (the Patrol's:
+    # none within 2.8 m), and that median is then the height of whatever stands around the
+    # robot: its caller gives `seed` instead, the sensor's height minus its mounting height.
+    if seed is None:
+        seed = float(np.median(low_z[near]))
+
+    # With a limit on the rise, the candidate of a cell is its lowest return within it.
+    limited = max_rise_deg < NO_RISE_LIMIT_DEG
+    if limited:
+        allowed = within_rise(height, radius, seed, max_rise_deg, rise_margin_m)
+        cells, lowest = lowest_allowed(order, cell, allowed)
+        low_z = candidate_grid(cells, height[lowest], sectors)
+        low_r = candidate_grid(cells, radius[lowest], sectors)
+        low_e = np.arctan2(low_z-origin[2], low_r)
 
     # Radial pass, all sectors at once.
     slope = math.tan(math.radians(max_slope_deg))
@@ -131,4 +195,11 @@ def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_de
     occupied = np.isin(column, np.unique(column[body])) if body.any() else np.zeros(count, dtype=bool)
     mask |= (over <= vegetation) & ~occupied
     mask &= ~occupied
+    if floor_band_m > 0.0:
+        # In a hall every floor ring ends against a wall, a rack or a pallet: a quarter of
+        # the floor returns of the real scans share a column with an object.
+        mask |= np.abs(over) < floor_band_m
+    if limited:
+        # The profile runs between candidates: its tolerance must not reach past the limit.
+        mask &= allowed
     return mask

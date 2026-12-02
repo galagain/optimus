@@ -1,7 +1,8 @@
 # perception — du scan à la carte
 
 Tout ce qui transforme un nuage de points en information : où est le sol, ce qui
-bouge, la forme du terrain, les objets mobiles, la cohérence des cartes, la couleur.
+bouge, la forme du terrain, les objets mobiles, la cohérence des cartes, la couleur
+et les classes vues par la caméra.
 
 | Fichier | Rôle |
 |---|---|
@@ -9,7 +10,8 @@ bouge, la forme du terrain, les objets mobiles, la cohérence des cartes, la cou
 | `native.cpp`, `native_backend.py` | Carte en mémoire, écrite en C++ : points, votes dynamiques, élévation, obstacles, plus court chemin |
 | `objects.py` | Regroupement des points dynamiques en objets, et suivi |
 | `consistency.py` | Contrôle des scans avant insertion, recalage sur la carte, comparaison entre robots |
-| `camera.py` | Caméra couleur en option : image en direct et carte colorée |
+| `camera.py` | La caméra d'un robot : images gardées, points du lidar projetés dans l'image, couleurs et classes reportées sur ces points |
+| `semantic.py`, `semantic_model.py` | Vue sémantique : le réseau qui classe l'image et son masque ; où sont ses poids, leur téléchargement |
 | `stage/` | La méthode du rapport de stage (voir `docs/`), gardée comme référence et comme option |
 
 `native.so` est compilé à partir de `native.cpp` par les scripts de lancement
@@ -115,19 +117,49 @@ des cellules d'obstacle sur ±12° et ±3 m, puis affinage cellule contre cellul
 chaque robot est recalée sur la plus ancienne ; un écart confirmé deux fois de suite
 déplace toute la carte fautive. `"consistency": false` désactive le contrôle d'un robot.
 
-## 5. La caméra (`camera.py`) — option
+## 5. La caméra et la vue sémantique (`camera.py`, `semantic.py`)
 
-Éteinte par défaut : une image fait 2,7 Mo, il en arrive plusieurs par seconde et
-par robot, et elles ont saturé la liaison avec le simulateur. Avec `"camera": true`
-sur un robot Zenoh :
+Une option du robot (`"camera"` dans sa configuration), sans effet sur la carte lidar :
+rien ici ne tourne tant que personne n'ouvre l'onglet. Les images ne sont reçues que
+pendant qu'une vue caméra, l'onglet RGB ou la vue sémantique est ouverte, et 15 s après.
 
-- les images ne sont reçues que pendant qu'une vue caméra ou l'onglet RGB est ouvert
-  sur la machine du site, et 15 s après (`"camera_keep": true` les garde en
-  permanence) ;
-- chaque scan traité pendant ce temps est projeté dans l'image la plus proche
-  (modèle sténopé du `camera_info`, pose de la caméra lue dans les transformations) ;
-  chaque point qui tombe dans l'image prend la couleur de son pixel ;
-- la carte garde un point coloré par voxel de 5 cm, vu du plus près.
+Deux transports :
+
+- **Zenoh** (la simulation Isaac) : `"camera": true` sur le robot. Une image brute fait
+  2,7 Mo et elles ont saturé la liaison avec le simulateur, d'où l'option éteinte par
+  défaut ; `"camera_keep": true` les garde en permanence. La pose de la caméra est lue
+  une fois dans les transformations du robot ;
+- **ROS 2** (le Patrol) : `"camera": {"image_topic", "info_topic", "lidar_calibration",
+  "image_delay_s"}`. Les images arrivent en JPEG ; personne ne publie les repères des
+  caméras du Patrol, la pose vient de son fichier de calibration lidar-caméra.
+
+**Projection** (`project`). Un point du lidar passe dans le repère optique de la caméra
+(rotation et translation lues dans les transformations ou dans `lidar_calibration`), puis dans l'image par le
+modèle de `camera_info` : focales, centre, et la distorsion `plumb_bob` (k1, k2, p1,
+p2, k3). Les Axis du Patrol déforment beaucoup (k1 ≈ −0,35) : loin de l'axe, le
+polynôme de distorsion se replie et ramènerait dans l'image des points qui n'y sont
+pas. `widest_radius2` cherche le rayon où il cesse de croître ; les points au-delà
+sont écartés, comme ceux à moins de 0,3 m devant la caméra.
+
+**Appariement** (`Camera.paint`, appelé à chaque scan tant que la caméra est écoutée).
+Le scan prend l'image dont la date est la plus proche de la sienne, à 120 ms au plus
+(`MAX_GAP_S`) ; `image_delay_s` retranche un retard connu de la date des images. Les
+40 dernières images sont gardées en JPEG, telles que reçues : une image n'est décodée
+que pour une inférence, l'aperçu ou la carte RGB.
+
+**Classes** (`semantic.py`). L'image est ramenée à 512 × 512, normalisée et passée à
+SegFormer-B0 (poids en 8 bits, onnxruntime sur le processeur, 2 threads). Ses 150
+classes sont regroupées en dix (`CLASSES`). Le masque a 128 × 128 cases : chaque point
+projeté prend la classe de la case où il tombe ; quand plusieurs retours tombent sur le
+même pixel de l'image, seul le plus proche est classé. `ColourMap` garde, par voxel de
+5 cm, l'observation faite de plus près. Un verrou du module laisse passer une seule
+inférence à la fois.
+
+**Poids** (`semantic_model.py`). `downloads/segformer-b0-ade-int8.onnx` (4,4 Mo, hors de
+git), reconnu à son SHA-256. `python3 -m perception.semantic_model` le télécharge,
+`--check` dit s'il est en place. Pour le Patrol, `scripts/fetch_optimus_semantic.sh`
+l'appelle sur le PC, et la construction de l'image Docker fait une inférence pour
+s'assurer que tout est là.
 
 ## Résultats mesurés
 
