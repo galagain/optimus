@@ -40,6 +40,26 @@ def velodyne_cloud(records):
     return message
 
 
+def ouster_cloud(times_ns):
+    """A cloud with an Ouster driver's time field: "t", nanoseconds after the stamp."""
+    record = np.dtype([('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('t', '<u4')])
+    records = np.zeros(len(times_ns), dtype=record)
+    records['x'] = 1.0
+    records['t'] = times_ns
+    message = PointCloud2()
+    message.height = 1
+    message.width = len(times_ns)
+    message.point_step = record.itemsize
+    message.row_step = message.point_step * message.width
+    message.fields = [
+        PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+        PointField(name='t', offset=12, datatype=PointField.UINT32, count=1)]
+    message.data = records.tobytes()
+    return message
+
+
 @unittest.skipIf(ROS_MISSING, f'ROS 2 is not installed here ({ROS_MISSING})')
 class VelodyneCloudTest(unittest.TestCase):
     def test_fields_of_several_types(self):
@@ -62,9 +82,19 @@ class VelodyneCloudTest(unittest.TestCase):
         records = np.zeros(2, dtype=VELODYNE_RECORD)
         records['x'] = [1.0, 2.0]
         records['time'] = [-0.0997, 0.0013]     # the real cloud's first and last points
-        points = cloud_points(velodyne_cloud(records), with_time=True)
+        points = cloud_points(velodyne_cloud(records), 'time')
         self.assertEqual(points.shape, (2, 4))
         np.testing.assert_allclose(points[:, 3], [-0.0997, 0.0013], rtol=1e-6)
+
+    def test_a_time_field_the_cloud_does_not_have(self):
+        records = np.zeros(2, dtype=VELODYNE_RECORD)
+        points = cloud_points(velodyne_cloud(records), 't')
+        self.assertEqual(points.shape, (2, 3))
+
+    def test_the_time_in_nanoseconds_of_an_ouster(self):
+        message = ouster_cloud([0, 50_000_000, 99_000_000])
+        points = cloud_points(message, 't', 1e-9)
+        np.testing.assert_allclose(points[:, 3], [0.0, 0.05, 0.099])
 
     def test_empty_cloud(self):
         records = np.zeros(0, dtype=VELODYNE_RECORD)

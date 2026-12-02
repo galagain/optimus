@@ -48,6 +48,7 @@ CAMERA_CHECK_PERIOD_S = 0.5   # how often the demand for the camera's images is 
 IMAGE_QUEUE_DEPTH = 5      # images kept by DDS: an old image is of no use
 NANOSECONDS_TO_S = 1e-9
 POINT_TIME_FIELD = 'time'  # per-point time of the Velodyne driver, read with "deskew"
+POINT_TIME_UNIT_S = 1.0    # its unit; an Ouster: "t" in nanoseconds (1e-9)
 # tf2 always uses the absolute /tf and /tf_static; a robot under a name has its own
 TF_REMAPS = ['--ros-args', '-r', '/tf:=tf', '-r', '/tf_static:=tf_static']
 
@@ -64,14 +65,15 @@ def matrix(transform):
     return rotation, np.array([t.x, t.y, t.z])
 
 
-def cloud_points(message, with_time=False):
-    """x, y, z of every point of a PointCloud2, as an N x 3 float64 array. With
-    `with_time`, and a cloud that has a `time` field (the Velodyne driver's: seconds after
-    the stamp of the cloud), N x 4 with that time last."""
+def cloud_points(message, time_field=None, time_unit_s=1.0):
+    """x, y, z of every point of a PointCloud2, as an N x 3 float64 array. With a
+    `time_field` that the cloud has, N x 4 with the time of each point last, in seconds
+    after the stamp of the cloud: the field times `time_unit_s` (the Velodyne driver's
+    "time" is in seconds, an Ouster's "t" in nanoseconds: 1e-9)."""
     field_names = ['x', 'y', 'z']
-    has_time = any(field.name == POINT_TIME_FIELD for field in message.fields)
-    if with_time and has_time:
-        field_names.append(POINT_TIME_FIELD)
+    has_time = any(field.name == time_field for field in message.fields)
+    if has_time:
+        field_names.append(time_field)
     # read_points gives one record per point. read_points_numpy would be shorter, but it
     # refuses a cloud whose fields are not all of one type, even those it is not asked
     # for: the Velodyne's has float32 coordinates and a uint16 ring number.
@@ -80,6 +82,8 @@ def cloud_points(message, with_time=False):
     points = np.empty((records.shape[0], len(field_names)), dtype=np.float64)
     for column, name in enumerate(field_names):
         points[:, column] = records[name]
+    if has_time:
+        points[:, 3] *= time_unit_s
     return points
 
 
@@ -224,11 +228,14 @@ class RosRobot:
         seconds = stamp.nanoseconds * NANOSECONDS_TO_S
         point_count = message.width * message.height
 
-        deskew = bool(self.config.get('deskew', False))
+        time_field = None
+        if self.config.get('deskew', False):
+            time_field = self.config.get('point_time_field', POINT_TIME_FIELD)
+        time_unit_s = self.config.get('point_time_unit_s', POINT_TIME_UNIT_S)
 
         # Decoding is left to the worker: this callback only queues the scan.
         def points():
-            return cloud_points(message, with_time=deskew)
+            return cloud_points(message, time_field, time_unit_s)
 
         def later(offset_s):
             return stamp_after(stamp, offset_s)

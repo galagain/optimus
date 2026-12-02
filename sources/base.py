@@ -21,14 +21,16 @@ class Scan:
 
     `points` may also be N x 4: the fourth column is the time of each point, in seconds
     after `stamp` (the Velodyne driver stamps a cloud at the end of its sweep, so its
-    times run from -0.1 to 0). `stamp_after(seconds)` then gives the stamp of an instant
-    that much later, for `lookup`: the worker places each point with the pose the sensor
-    had when it took that point (viewer/stream_worker.py, deskewed)."""
+    times run from -0.1 to 0; an Ouster's, at its start: from 0 to 0.1).
+    `stamp_after(seconds)` then gives the stamp of an instant that much later, for
+    `lookup`: the worker places each point with the pose the sensor had when it took that
+    point (viewer/stream_worker.py, deskewed)."""
 
     def __init__(self, stamp, seconds, frame, points, raw_count, stamp_after=None):
         self.stamp, self.time, self.frame = stamp, seconds, frame
         self.points, self.raw_count = points, raw_count
         self.stamp_after = stamp_after
+        self.loaded = None      # decoded once: a scan waiting for its pose is tried again
 
     def load(self):
         points, _ = self.load_timed()
@@ -36,6 +38,8 @@ class Scan:
 
     def load_timed(self):
         """(points N x 3, times N), the times None when the source gave none."""
+        if self.loaded is not None:
+            return self.loaded
         data = self.points() if callable(self.points) else self.points
         data = np.asarray(data)
         times = None
@@ -48,4 +52,5 @@ class Scan:
         points = np.ascontiguousarray(points[valid], dtype=np.float64)
         if times is not None:
             times = np.ascontiguousarray(times[valid], dtype=np.float64)
-        return points, times
+        self.loaded = (points, times)
+        return self.loaded

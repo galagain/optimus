@@ -34,10 +34,12 @@ def carry(move, points, rotation, origin, pose):
     return points @ turn.T+shift, turn @ rotation, turn @ origin+shift, [*position.tolist(), yaw]
 
 
-# A cloud whose points span less than this before its stamp is left as it is: no sweep
-# to undo, or a driver that stamps its clouds at the start of the sweep (the pose after
-# the stamp is not known yet when the scan arrives).
+# A cloud whose points span less than this is left as it is: no sweep to undo.
 MIN_SWEEP_S = 0.01
+# Points this little after the stamp are placed with the pose at the stamp: the Velodyne
+# driver stamps its cloud at the end of the sweep, but its last points come 1.3 ms later,
+# and the pose of that instant would only be known with the next pose (0.1 s later).
+LATE_POINTS_S = 0.005
 SMALLEST_TURN_RAD = 1e-9
 
 
@@ -63,28 +65,42 @@ def turned(points, axis, angles):
     return points * cosine + across * sine + along * (1.0 - cosine)
 
 
-def deskewed(sensor, times, start, reference):
-    """The points of one sweep in the sensor frame at the stamp of the scan, each moved
-    by what the sensor did between the moment it took that point and the stamp.
+def sweep_ends(times):
+    """(first, last) instant of a sweep, in seconds after the stamp of its cloud."""
+    first_s = float(times.min())
+    last_s = float(times.max())
+    if 0.0 < last_s <= LATE_POINTS_S:
+        last_s = 0.0
+    return first_s, last_s
+
+
+def deskewed(sensor, times, first, last, reference):
+    """The points of one sweep in the sensor frame at the stamp of the scan, each placed
+    with the pose the sensor had when it took that point.
 
     sensor: N x 3, in the sensor frame; times: N, seconds after the stamp (negative
-    before it); start, reference: (rotation, origin) of the sensor in the map at the
-    first point and at the stamp. A lidar turn lasts 0.1 s: within it the motion is
-    taken as uniform, so a point taken a fraction f of the sweep before the stamp gets
-    f of the sensor's motion from start to reference."""
-    first_s = float(times.min())
-    start_rotation, start_origin = start
+    before it); first, last, reference: (rotation, origin) of the sensor in the map at
+    the two ends of the sweep (`sweep_ends`) and at the stamp. A lidar turn lasts 0.1 s:
+    within it the motion is taken as uniform, so a point taken a fraction f of the way
+    through the sweep gets f of the sensor's motion from its first pose to its last."""
+    first_s, last_s = sweep_ends(times)
+    first_rotation, first_origin = first
+    last_rotation, last_origin = last
     rotation, origin = reference
-    # Pose of the sensor at the first point, seen from the sensor at the stamp.
-    relative_rotation = rotation.T @ start_rotation
-    relative_shift = rotation.T @ (start_origin - origin)
-    remaining = np.clip(times / first_s, 0.0, 1.0)    # 1 at the first point, 0 at the stamp
-    motion = rotation_vector(relative_rotation)
+    # Motion of the sensor over the sweep, in its frame at the first point.
+    sweep_rotation = first_rotation.T @ last_rotation
+    sweep_shift = first_rotation.T @ (last_origin - first_origin)
+    fraction = np.clip((times - first_s) / (last_s - first_s), 0.0, 1.0)
+    motion = rotation_vector(sweep_rotation)
     angle = float(np.linalg.norm(motion))
-    moved = sensor
+    in_first = sensor
     if angle >= SMALLEST_TURN_RAD:
-        moved = turned(sensor, motion / angle, remaining * angle)
-    return moved + remaining[:, None] * relative_shift
+        in_first = turned(sensor, motion / angle, fraction * angle)
+    in_first = in_first + fraction[:, None] * sweep_shift
+    # From the sensor frame at the first point to the sensor frame at the stamp.
+    to_reference = rotation.T @ first_rotation
+    offset = rotation.T @ (first_origin - origin)
+    return in_first @ to_reference.T + offset
 
 
 def beyond_range(sensor, min_range_m):
@@ -282,15 +298,23 @@ class RobotWorker:
         return points, sensor, rotation, origin, pose, scan.time, version, scan.frame
 
     def deskew(self, scan, sensor, times, reference):
-        """The scan's points as if all were taken at its stamp (`deskewed`), when it
-        has times that start before that stamp. `reference`: (rotation, origin) of the
-        sensor in the map at the stamp."""
-        first_s = float(times.min())
-        if first_s > -MIN_SWEEP_S:
+        """The scan's points as if all were taken at its stamp (`deskewed`).
+        `reference`: (rotation, origin) of the sensor in the map at the stamp. A cloud
+        stamped at the start of its sweep (an Ouster's) needs the pose at its end: until
+        that pose arrives, `lookup` raises TransformUnavailable and the scan waits."""
+        first_s, last_s = sweep_ends(times)
+        if last_s - first_s < MIN_SWEEP_S:
             return sensor
-        start_stamp = scan.stamp_after(first_s)
-        start = self.lookup(self.config['frame'], scan.frame, start_stamp)
-        return deskewed(sensor, times, start, reference)
+        first = self.pose_after(scan, first_s, reference)
+        last = self.pose_after(scan, last_s, reference)
+        return deskewed(sensor, times, first, last, reference)
+
+    def pose_after(self, scan, offset_s, reference):
+        """(rotation, origin) of the sensor `offset_s` seconds after the scan's stamp."""
+        if offset_s == 0.0:
+            return reference
+        stamp = scan.stamp_after(offset_s)
+        return self.lookup(self.config['frame'], scan.frame, stamp)
 
     def aligned_pose(self, base_rotation, position):
         """[x, y, z, yaw] of the robot base in the common frame."""
