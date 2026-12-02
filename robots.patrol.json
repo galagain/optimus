@@ -14,6 +14,7 @@
       "base_frame": "base_link",
       "base_to_centre_m": 0.325,
       "min_range_m": 1.0,
+      "deskew": true,
       "sensor_height_m": 0.74,
       "ground_max_rise_deg": 0.5,
       "ground_rise_margin_m": 0.06,
