@@ -288,6 +288,17 @@ class SliceEvidenceTests(unittest.TestCase):
         self.assertEqual(int(cable_column[SLICE_STAY_FIELD]), 1 << CABLE_SLICE)
         self.assertEqual(int(cable_column[SLICE_LIVE_FIELD]), 0)
 
+    def test_someone_who_stood_and_left_fades_once_the_floor_is_seen(self):
+        """3 s in front of the robot, then gone: the floor seen again in the column (a ring
+        of self.floor falls in it) clears what stayed."""
+        person = self.block(5.1, 0.1, 0.12, 1.7)
+        for index in range(30):
+            self.feed(person, index * 0.1)
+        self.assertNotEqual(int(self.column(5.1, 0.1)[SLICE_STAY_FIELD]), 0)
+        for index in range(30, 50):
+            self.feed(np.empty((0, 3)), index * 0.1)
+        self.assertEqual(int(self.column(5.1, 0.1)[SLICE_STAY_FIELD]), 0)
+
     def test_slices_fade_once_only_ground_is_seen(self):
         table = self.block(4.1, 0.1, 0.72, 0.80)
         for index in range(4):

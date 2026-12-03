@@ -117,10 +117,16 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   se mesurent depuis le sol le plus bas à 0,5 m autour (vu de loin, le dessus de l'objet
   passe pour du sol et soulève celui de sa colonne) ; `live` ne baisse sur du sol seul
   qu'après 4 scans sans retour ; ce qui reste y entre après 2 s de retours quel que soit
-  le vote, et ne s'efface plus sur du sol vu à côté, seulement quand un rayon traverse
-  l'endroit à plus de 3 m. Sur un essai simulé (le Patrol fonce à 0,4 m/s vers un chemin
-  de câbles de 0,15 m), l'obstacle apparaît à 2,4 m du pare-chocs et reste entier jusqu'au
-  bout ; avant, il n'apparaissait jamais, puis, avec les seules tranches, à moitié.
+  le vote, et le sol ne l'efface que vu à hauteur du sol (sous la première tranche : le
+  dessus d'un chemin de câbles vu de loin passe pour du sol) ; un rayon qui traverse
+  l'endroit l'efface aussi, à moins de 3 m seulement si ce qui était là était haut
+  (hauteur moyenne d'au moins 0,35 m : un rayon visé sur un objet bas passe par-dessus).
+  Sur un essai simulé (le Patrol fonce à 0,4 m/s vers un chemin de câbles de 0,15 m),
+  l'obstacle apparaît à 2,4 m du pare-chocs et reste entier jusqu'au bout ; avant, il
+  n'apparaissait jamais, puis, avec les seules tranches, à moitié. Une première version
+  ignorait tout sol pour ce qui reste et n'effaçait rien à moins de 3 m : une personne
+  arrêtée 2 s devant le Patrol garé restait sur sa carte après son départ (simulé : 27
+  cases 19 s après, 1 avec les deux règles ci-dessus).
 - **Vu à travers** : seules les colonnes qui ont une évidence sont visitées (l'ensemble
   `standing`), et non plus toutes celles d'un carré de 60 m de côté à chaque scan
   (58 000 recherches avec des cases de 25 cm, 231 000 avec des cases de 12,5 cm).

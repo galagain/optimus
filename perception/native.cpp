@@ -507,6 +507,7 @@ static void fuse_ground(const Cache& cache, int64_t key, Elevation& cell, float 
 // What one scan found in a column.
 struct ColumnSum {
     double z = 0; int n = 0;           // ground returns: sum of heights, number
+    float ground_low = NAN;            // the lowest of them
     float top = NAN;                   // highest static return
     int body = 0, still = 0;           // returns in the single band, those not called dynamic
     double body_z = 0;
@@ -524,6 +525,9 @@ struct ColumnSum {
 // its own column: measured from there, a cable tray of 0.15 m stood 0.06 m high and
 // stopped nobody (3 Dec 2026). Eight lookups, on a ring.
 constexpr double kSliceBaseM = 0.5;
+// What stood lower than this above the ground (mean height of its returns) is only
+// cleared by being seen through farther than kBlindM (update_slices, update_elevation).
+constexpr float kSeenOverM = 0.35f;
 static float slice_base(const Cache& cache, int64_t key, float own) {
     int cx = int32_t(key >> 32), cy = int32_t(key & 0xffffffffLL);
     int reach = std::max(1, int(std::lround(kSliceBaseM/cache.elevation_cell)));
@@ -568,9 +572,13 @@ static bool has_slices(const Elevation& cell) {
 //   kQuietScans scans;
 // - `slice_stay`: enters after a run of sliced returns in the column (any slice) of
 //   kStayS, whatever the motion detector called them (a low object swept by one ring
-//   after another looks as if it arrived); ground seen in the column does not lower it,
-//   only being seen through farther than kBlindM (update_elevation) or another robot's
-//   look (elevation_clear). Something passing by never stays kStayS in a column.
+//   after another looks as if it arrived). Ground returns lower it only where what stood
+//   was high (kSeenOverM) and when they lie at the floor, below the first slice: the
+//   floor beside a cable tray, in its column, is seen while no ring reaches the tray,
+//   and its top seen from afar is called ground. Being seen through also lowers it
+//   (update_elevation), and another robot's look (elevation_clear).
+// Before the floor rule, `slice_stay` ignored ground returns altogether: someone who had
+// stood 2 s in front of a parked Patrol stayed on its map after leaving (3 Dec 2026).
 static void update_slices(Elevation& cell, const ColumnSum& sum, float now, uint64_t frame) {
     bool stays = false;
     if (sum.sliced) {
@@ -580,6 +588,8 @@ static void update_slices(Elevation& cell, const ColumnSum& sum, float now, uint
         stays = now-cell.slice_since >= kStayS;
     }
     bool ground_only = sum.sliced == 0 && sum.n > 0 && frame-cell.slice_hit >= kQuietScans;
+    bool high = cell.slice_body-sum.slice_base >= kSeenOverM;          // false when unknown
+    bool floor_seen = ground_only && high && sum.ground_low-sum.slice_base < kSliceEdges[0];
     for (int k = 0; k < kSlices; ++k) {
         int rise = sum.slice[k] >= 2 ? 3 : sum.slice[k];
         if (rise) {
@@ -588,6 +598,7 @@ static void update_slices(Elevation& cell, const ColumnSum& sum, float now, uint
                 cell.slice_stay[k] = int8_t(std::min(cell.slice_stay[k]+rise, kObstacleMax));
         } else if (ground_only) {
             cell.slice_live[k] = int8_t(std::max(cell.slice_live[k]-1, 0));
+            if (floor_seen) cell.slice_stay[k] = int8_t(std::max(cell.slice_stay[k]-1, 0));
         }
     }
     if (!sum.sliced) return;
@@ -626,7 +637,11 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
         if (!previous || key != previous_key) { previous = &scan[key]; previous_key = key; }
         ColumnSum& sum = *previous;
         sums[i] = previous;
-        if (ground[i]) { sum.z += p[2]; ++sum.n; }
+        if (ground[i]) {
+            sum.z += p[2];
+            ++sum.n;
+            if (std::isnan(sum.ground_low) || p[2] < sum.ground_low) sum.ground_low = float(p[2]);
+        }
         else if (labels[i] == 2 && (std::isnan(sum.top) || p[2] > sum.top)) sum.top = float(p[2]);
     }
     for (auto& entry : scan) {
@@ -661,9 +676,9 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
     cache.recent.emplace_back();
     LocalScan& local = cache.recent.back();
     int local_reach = int(kLocalReachM/size);
-    for (const auto& entry : scan) {
+    for (auto& entry : scan) {
         Elevation& cell = *entry.second.cell;
-        const ColumnSum& sum = entry.second;
+        ColumnSum& sum = entry.second;
         int change = sum.body >= 2 ? 3 : sum.body == 1 ? 1 : sum.n ? -1 : 0;
         cell.live = int8_t(std::clamp(int(cell.live)+change, 0, kObstacleMax));
         if (sum.body) {
@@ -680,6 +695,11 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
             cell.body = std::isnan(cell.body) ? mean : 0.7f*cell.body+0.3f*mean;
             cell.hit = cache.frame;
             cell.through = 0;
+        }
+        if (sum.n && !sum.based && has_slices(cell)) {   // ground only: is it the floor?
+            sum.base = local_ground(cache, entry.first);
+            sum.slice_base = slice_base(cache, entry.first, sum.base);
+            sum.based = true;
         }
         update_slices(cell, sum, now, cache.frame);
         if (sum.body || sum.sliced) cache.standing.insert(entry.first);
@@ -719,10 +739,16 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
             cell.stamp = stamp;
             if (near) local.cleared.push_back(key);
         }
-        // Not within kBlindM for the slices: the rays that pass there over something low
-        // land on the ground behind it, which proves nothing (update_slices).
+        // Within kBlindM only for what stood high: the ray aimed at something low passes
+        // over it and lands on the floor behind (a pixel of the depth image is 1 degree:
+        // 5 cm at 3 m), which proves nothing.
         point[2] = cell.slice_body;
-        if (sliced && !blind && !std::isnan(cell.slice_body) && !(sum && sum->sliced)
+        bool checkable = !blind;
+        if (sliced && blind && !std::isnan(cell.slice_body)) {
+            float base = slice_base(cache, key, cell.ground);
+            checkable = cell.slice_body-base >= kSeenOverM;
+        }
+        if (sliced && checkable && !std::isnan(cell.slice_body) && !(sum && sum->sliced)
             && clears(frame, point, cell.slice_through, cell.slice_hit, cache.frame, blind)) {
             for (int k = 0; k < kSlices; ++k) {
                 cell.slice_live[k] = int8_t(std::max(0, cell.slice_live[k]-2));
