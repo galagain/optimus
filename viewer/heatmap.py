@@ -1,60 +1,98 @@
 """Heat map of what one robot's lidar measures on the ground, in its map frame.
 
-Each cell of ground a scan has just measured lights up, and its brightness halves every
-HALF_LIFE_S seconds: the page shows where the robot really sees the ground now, against
-where its lidar could in theory (`field`). The difference is what hides the ground from
-it: something in the way, a floor that sends nothing back, or no floor at all.
+Each cell of ground counts the returns the lidar got from it since the map began, and
+the page paints the counts like a map of where people run: nearly black where the lidar
+hardly measured, then red, orange and white where it measured most, on a logarithmic
+scale. The bright lanes are where the robot drove and looked. What stays dark inside the
+theoretical field of its lidar (`field`) is ground it does not measure: something in the
+way, a floor that sends nothing back, or no floor at all.
 
-The cells are kept only while a page asks for them (WATCHED_S): a scan of the Patrol
+One scan in SCAN_STEP is counted: the picture is the same and a scan of the Patrol
 touches a thousand cells, ten times a second.
 """
+import base64
 import math
 
 import numpy as np
 
 CELL_M = 0.25
-HALF_LIFE_S = 3            # the brightness of a measure halves in that time
-HORIZON_S = 5 * HALF_LIFE_S    # after that (3 % left) a measure is forgotten
-WATCHED_S = 5.0            # a page asked for the heat map this recently: it is kept up to date
+SCAN_STEP = 5              # one scan in five is counted (two a second from a 10 Hz lidar)
+DIM_SHARE = 5.0            # the cells below this percentile of the counts are the darkest
+BRIGHT_SHARE = 99.5        # those above this one are at full brightness
+LEVELS = 255               # brightness levels sent to the page; 0 is "never measured"
+HEIGHT_STEP_M = 0.05       # heights are sent in steps of 5 cm above the lowest cell (255 steps)
 OFFSET = 1 << 20           # cell indices are packed in one integer (cells within +-250 km)
 
 
 class Heatmap:
     def __init__(self):
-        self.cells = {}                 # packed (i, j) -> (time of the last measure, height)
-        self.asked = -math.inf          # when a page last asked (same clock as `now`)
+        self.keys = np.empty(0, dtype=np.int64)         # packed (i, j) of the cells measured, sorted
+        self.counts = np.empty(0, dtype=np.float64)     # ground returns counted in each
+        self.heights = np.empty(0, dtype=np.float32)    # height of the last one
+        self.scans = 0
 
-    def measure(self, points, ground, now):
-        """Take in the ground returns of one scan. points: N×3 in the map frame;
-        ground: their ground mask; now: seconds on a clock that never steps back."""
-        if now - self.asked > WATCHED_S:
-            self.cells = {}             # nobody looks: nothing to keep
+    def measure(self, points, ground):
+        """Take in the ground returns of one scan (one scan in SCAN_STEP is counted).
+        points: N×3 in the map frame; ground: their ground mask."""
+        self.scans += 1
+        if (self.scans - 1) % SCAN_STEP:
             return
         floor = np.asarray(points)[np.asarray(ground, dtype=bool)]
         floor = floor[np.isfinite(floor).all(axis=1)]
         if len(floor) == 0:
             return
         index = np.floor(floor[:, :2] / CELL_M).astype(np.int64) + OFFSET
-        packed, first = np.unique(index[:, 0] * (2 * OFFSET) + index[:, 1], return_index=True)
-        heights = floor[first, 2]
-        for key, height in zip(packed.tolist(), heights.tolist()):
-            self.cells[key] = (now, height)
+        packed, first, found = np.unique(index[:, 0] * (2 * OFFSET) + index[:, 1],
+                                         return_index=True, return_counts=True)
+        heights = floor[first, 2].astype(np.float32)
+        place = np.searchsorted(self.keys, packed)
+        known = place < len(self.keys)
+        known[known] = self.keys[place[known]] == packed[known]
+        self.counts[place[known]] += found[known]
+        self.heights[place[known]] = heights[known]
+        if known.all():
+            return
+        new = ~known                       # `place` is where each new cell goes in the sorted arrays
+        self.keys = np.insert(self.keys, place[new], packed[new])
+        self.counts = np.insert(self.counts, place[new], found[new])
+        self.heights = np.insert(self.heights, place[new], heights[new])
 
-    def snapshot(self, now):
-        """[[x index, y index, height, seconds since the last measure], ...] of the cells
-        measured within HORIZON_S; asking keeps the heat map up to date for WATCHED_S."""
-        self.asked = now
-        recent = {}
-        rows = []
-        for key, (stamp, height) in self.cells.items():
-            age = now - stamp
-            if age >= HORIZON_S:
-                continue
-            recent[key] = (stamp, height)
-            i, j = key // (2 * OFFSET) - OFFSET, key % (2 * OFFSET) - OFFSET
-            rows.append([i, j, round(height, 2), round(age, 1)])
-        self.cells = recent
-        return rows
+    def cells(self):
+        """(x index, y index) of the cells measured, as two arrays."""
+        return self.keys // (2 * OFFSET) - OFFSET, self.keys % (2 * OFFSET) - OFFSET
+
+    def levels(self):
+        """Brightness 1..LEVELS of each cell measured: the logarithm of its count, from
+        the DIM_SHARE percentile of the counts (1) to the BRIGHT_SHARE one (LEVELS).
+        Without the logarithm the few cells where the rings of a parked lidar fall
+        would be the only ones lit; between two percentiles the whole range of colours
+        is used whether the map is a minute or an hour old."""
+        dim, full = np.log1p(np.percentile(self.counts, (DIM_SHARE, BRIGHT_SHARE)))
+        if full - dim < 1e-6:
+            return np.full(len(self.counts), LEVELS, dtype=np.uint8)
+        share = np.clip((np.log1p(self.counts) - dim) / (full - dim), 0.0, 1.0)
+        return (1 + np.round(share * (LEVELS - 1))).astype(np.uint8)
+
+    def snapshot(self):
+        """The heat map as a picture of the cells measured, or None before any measure:
+        dict(i0, j0, width, height, z0, z_step_m, levels, heights). Cell (i0+a, j0+b) is
+        byte b*width+a of `levels` (0 never measured, else 1..LEVELS) and of `heights`
+        (steps of z_step_m above z0); both are base64. A picture, not a list of cells:
+        a hall is tens of thousands of cells, and most of a picture is zeros that gzip
+        removes."""
+        if len(self.keys) == 0:
+            return None
+        i, j = self.cells()
+        i0, j0 = int(i.min()), int(j.min())
+        width, height = int(i.max()) - i0 + 1, int(j.max()) - j0 + 1
+        z0 = float(self.heights.min())
+        levels = np.zeros((height, width), dtype=np.uint8)
+        levels[j - j0, i - i0] = self.levels()
+        steps = np.zeros((height, width), dtype=np.uint8)
+        steps[j - j0, i - i0] = np.clip(np.round((self.heights - z0) / HEIGHT_STEP_M), 0, 255)
+        return dict(i0=i0, j0=j0, width=width, height=height, z0=round(z0, 2), z_step_m=HEIGHT_STEP_M,
+                    levels=base64.b64encode(levels.tobytes()).decode(),
+                    heights=base64.b64encode(steps.tobytes()).decode())
 
 
 def field(config, sensor):

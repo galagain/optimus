@@ -34,7 +34,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
-| `GET /api/heatmap` | Sol mesuré par le LiDAR de chaque robot dans les 15 dernières secondes, dans le repère de sa carte. Le JSON fournit la scène, la taille de case, la demi-vie et, pour chaque robot, son époque, ses cases `[indice x, indice y, hauteur en m, secondes depuis la dernière mesure]` et son champ théorique `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`). Les cases ne sont tenues à jour que tant qu'une page les demande |
+| `GET /api/heatmap` | Combien le LiDAR de chaque robot a mesuré chaque case de sol depuis le début de sa carte, dans le repère de cette carte. Le JSON fournit la scène, la taille de case et, pour chaque robot, son époque, son champ théorique `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`) et `heat` (`null` avant la première mesure) : une image `width` × `height` dont la case (`i0`+a, `j0`+b) est l'octet b·`width`+a de `levels` (0 jamais mesurée, sinon 1 à 255, logarithme du nombre de retours de sol) et de `heights` (hauteur en pas de `z_step_m` au-dessus de `z0`), tous deux en base64 |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
@@ -189,20 +189,22 @@ une modification.
   noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
   *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
   leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
-- **Heat map.** Le bouton *Heat map* allume le sol que le LiDAR de chaque robot
-  visible **mesure à l'instant** : chaque case de 25 cm où un scan a trouvé du sol
-  s'allume, puis sa luminosité baisse de moitié toutes les 3 secondes (« mesure
-  récente » claire, « mesure ancienne » sombre) ; au bout de 15 s elle est oubliée.
+- **Heat map.** Le bouton *Heat map* montre **combien le LiDAR de chaque robot
+  visible a mesuré le sol** depuis le début de sa carte, comme une carte des endroits
+  où les gens courent : chaque case de 25 cm compte ses retours de sol (un scan sur
+  cinq), et la page la peint du presque noir (peu mesurée) au rouge, à l'orange puis au
+  blanc (très mesurée), sur une échelle logarithmique, avec un halo. Les couloirs
+  clairs sont ceux où le robot a roulé et regardé ; là où deux robots ont mesuré le
+  même sol, la plus claire des deux couleurs est gardée. Le cumul repart de zéro quand la carte du robot
+  est réinitialisée ou recalée.
   Les deux cercles en pointillé bornent le **champ théorique** : là où le LiDAR
   pourrait mesurer le sol s'il était plat et dégagé, entre l'endroit où son anneau le
   plus bas touche le sol (`sensor_height_m` et `lowest_ring_deg` du robot ; 2,76 m
   pour le Patrol) et la portée de sa carte (`cache_radius_m`). Ce qui reste noir dans
   cet anneau est ce que le robot ne voit pas : caché par un obstacle, un sol qui ne
-  renvoie rien, ou pas de sol du tout. Le serveur ne tient ces cases à jour que tant
-  qu'une page les demande (un scan en touche un millier) ; un recalage ou une
-  réinitialisation de la carte d'un robot efface les siennes. Elle remplace la vue
-  *Passages* (les cases où les robots étaient passés), d'après la maquette « Empreinte
-  de perception au sol » (3 déc. 2026).
+  renvoie rien, ou pas de sol du tout. Elle remplace la vue *Passages* (les cases où
+  les robots étaient passés) ; elle montrait d'abord le sol mesuré à l'instant, qui
+  s'éteignait en 15 s, et cumule depuis le 3 déc. 2026.
 - **Caméra de la vue.** Elle suit la carte qui grandit tant qu'on ne l'a pas
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son

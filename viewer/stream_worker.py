@@ -527,7 +527,7 @@ class RobotWorker:
             self.objects = objects
             self.pose = pose
             if heatmap is self.heatmap:        # no reanchor since this scan was placed
-                heatmap.measure(points, ground, now)
+                heatmap.measure(points, ground)
                 self.sensor = [float(value) for value in origin]
             if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
                 self.trail = []      # the robot was moved: a new path starts here
@@ -598,12 +598,13 @@ class RobotWorker:
         return light[:4]
 
     def heat_snapshot(self):
-        """For the page's heat map: the ground cells its lidar measured lately, and
-        where it could measure the ground in theory (viewer/heatmap.py)."""
+        """For the page's heat map: how much its lidar has measured each cell of ground
+        since its map began (None before any measure), and where it could measure the
+        ground in theory (viewer/heatmap.py)."""
         with self.state_lock:
             current = self.epoch == self.cache_epoch
-            cells = self.heatmap.snapshot(time.monotonic()) if current else []
-            return dict(epoch=self.epoch, cells=cells, field=field(self.config, self.sensor if current else None))
+            heat = self.heatmap.snapshot() if current else None
+            return dict(epoch=self.epoch, heat=heat, field=field(self.config, self.sensor if current else None))
 
     def status(self, light=False):
         now = time.monotonic()

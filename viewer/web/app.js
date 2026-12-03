@@ -195,21 +195,44 @@ function software(list, view, grounds) {
   buffer.getContext('2d').putImageData(image, 0, 0);
   ctx.drawImage(buffer, 0, 0, w, h);
 }
-// Heat map: the ground each robot's lidar has just measured (viewer/heatmap.py). The
-// server keeps it up to date only while a page asks; between two answers the measures
-// go on fading here.
-const HEAT_RECENT = [113, 224, 206];             // #71e0ce, a measure of this instant
+// Heat map: how much each robot's lidar has measured the ground since its map began
+// (viewer/heatmap.py), painted like a map of where people run: nearly black where it
+// hardly measured, then red, orange and white where it measured most.
+const HEAT_STOPS = [[0, [34, 6, 44]], [.2, [84, 10, 44]], [.4, [158, 18, 28]], [.58, [224, 52, 14]],
+                    [.74, [252, 128, 20]], [.88, [255, 208, 66]], [1, [255, 250, 222]]];
+const HEAT_BANDS = 32;                           // the 255 levels are painted in this many colours
+const HEAT_FIELD = 'rgba(255, 232, 196, .75)';   // the dashed circles of the theoretical field
+function heatColor(share) {
+  let k = 1;
+  while (k < HEAT_STOPS.length - 1 && HEAT_STOPS[k][0] < share) k++;
+  const [from, low] = HEAT_STOPS[k - 1], [to, high] = HEAT_STOPS[k];
+  const mix = Math.min(1, Math.max(0, (share - from) / (to - from)));
+  const channels = low.map((value, index) => Math.round(value + (high[index] - value) * mix));
+  return `rgba(${channels.join(', ')}, ${(.5 + .5 * Math.min(1, share / .4)).toFixed(2)})`;
+}
+const HEAT_COLORS = Array.from({length: HEAT_BANDS}, (_, band) => heatColor((band + .5) / HEAT_BANDS));
+let heatLayer = null;                            // the heat alone, to lay it twice: as a halo, then sharp
+function bytes(text) {
+  const binary = atob(text), data = new Uint8Array(binary.length);
+  for (let k = 0; k < binary.length; k++) data[k] = binary.charCodeAt(k);
+  return data;
+}
 async function loadHeat() {
   if (heatRequest || performance.now() < nextHeatPoll || document.hidden) return;
   const request = heatRequest = {};
-  nextHeatPoll = performance.now() + 1000;
+  nextHeatPoll = performance.now() + 2000;
   try {
     const response = await fetch('/api/heatmap', {signal: AbortSignal.timeout(3500)});
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (heatRequest !== request || data.scene !== scene) return;
-    heat = {...data, received: performance.now()};
-    $('heat-note').textContent = 'Luminosité divisée par 2 toutes les ' + data.half_life_s + ' s';
+    for (const robot of Object.values(data.robots)) {
+      if (!robot.heat) continue;
+      robot.heat.levels = bytes(robot.heat.levels);
+      robot.heat.heights = bytes(robot.heat.heights);
+    }
+    heat = data;
+    $('heat-note').textContent = 'Cumul depuis le début de la carte, échelle logarithmique';
   } catch {
     if (heatRequest === request) $('heat-note').textContent = 'Données indisponibles';
   } finally {
@@ -229,25 +252,60 @@ function groundCircle(x, y, z, radius, axes) {
   ctx.stroke();
 }
 
-function drawHeat(visible, now) {
+// The cells of one robot's heat, as one outline per colour band. The view has no
+// perspective: a cell is the same parallelogram everywhere, moved by its indices and height.
+function heatOutlines(picture, size, axes, outlines) {
+  const [x0, y0] = project([0, 0, 0], axes);
+  const [ix, iy] = project([size, 0, 0], axes), [jx, jy] = project([0, size, 0], axes);
+  const [zx, zy] = project([0, 0, 1], axes);
+  const ax = ix - x0, ay = iy - y0, bx = jx - x0, by = jy - y0, cx = zx - x0, cy = zy - y0;
+  const {i0, j0, width: columns, height: rows, z0, z_step_m: step, levels, heights} = picture;
+  for (let b = 0; b < rows; b++) for (let a = 0; a < columns; a++) {
+    const level = levels[b * columns + a];
+    if (!level) continue;
+    const z = z0 + heights[b * columns + a] * step;
+    const x = x0 + (i0 + a) * ax + (j0 + b) * bx + z * cx, y = y0 + (i0 + a) * ay + (j0 + b) * by + z * cy;
+    if (x < -40 || y < -40 || x > width + 40 || y > height + 40) continue;
+    const outline = outlines[Math.min(HEAT_BANDS - 1, Math.floor((level - 1) * HEAT_BANDS / 255))];
+    outline.moveTo(x, y); outline.lineTo(x + ax, y + ay);
+    outline.lineTo(x + ax + bx, y + ay + by); outline.lineTo(x + bx, y + by);
+    outline.closePath();
+  }
+}
+
+function drawHeat(visible) {
   if (!heat) return;
   const included = visible.filter(robot => heat.robots[robot.id]?.epoch === robot.epoch);
-  const axes = basis(), size = heat.cell_m, waited = (now - heat.received) / 1000;
-  ctx.save();
-  ctx.fillStyle = `rgb(${HEAT_RECENT.join(', ')})`;
-  for (const robot of included) for (const [i, j, z, age] of heat.robots[robot.id].cells) {
-    const brightness = 2 ** (-(age + waited) / heat.half_life_s);
-    if (brightness < .03) continue;
-    const x = i * size, y = j * size;
-    ctx.globalAlpha = .92 * brightness;
-    ctx.beginPath();
-    ctx.moveTo(...project([x, y, z], axes)); ctx.lineTo(...project([x + size, y, z], axes));
-    ctx.lineTo(...project([x + size, y + size, z], axes)); ctx.lineTo(...project([x, y + size, z], axes));
-    ctx.closePath(); ctx.fill();
+  const axes = basis();
+  if (!heatLayer) heatLayer = document.createElement('canvas');
+  if (heatLayer.width !== canvas.width || heatLayer.height !== canvas.height) {
+    heatLayer.width = canvas.width; heatLayer.height = canvas.height;
   }
+  const layer = heatLayer.getContext('2d');
+  layer.clearRect(0, 0, heatLayer.width, heatLayer.height);
+  const outlines = Array.from({length: HEAT_BANDS}, () => new Path2D());
+  for (const robot of included) {
+    const picture = heat.robots[robot.id].heat;
+    if (picture) heatOutlines(picture, heat.cell_m, axes, outlines);
+  }
+  // Where two robots measured the same ground the brighter of the two shows: adding
+  // their colours turned the whole of a shared hall white.
+  layer.globalCompositeOperation = 'lighten';
+  outlines.forEach((outline, band) => { layer.fillStyle = HEAT_COLORS[band]; layer.fill(outline); });
+  ctx.save();
+  if ('filter' in ctx) {                         // the halo; a browser without it shows the heat sharp only
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.filter = `blur(${Math.max(3, Math.min(14, zoom * heat.cell_m * .8)).toFixed(1)}px)`;
+    ctx.globalAlpha = .55;
+    ctx.drawImage(heatLayer, 0, 0, width, height);
+    ctx.filter = 'none';
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.drawImage(heatLayer, 0, 0, width, height);
   // Where each lidar could measure the ground in theory: between these two circles.
-  ctx.globalAlpha = .7; ctx.lineWidth = 1.5; ctx.setLineDash([7, 6]);
-  ctx.strokeStyle = `rgb(${HEAT_RECENT.join(', ')})`;
+  ctx.lineWidth = 1.5; ctx.setLineDash([7, 6]);
+  ctx.strokeStyle = HEAT_FIELD;
   for (const robot of included) {
     const field = heat.robots[robot.id].field;
     if (!field) continue;
@@ -735,7 +793,7 @@ function draw() {
   const view = options(), list = layers(visible), grounds = terrains(visible);
   if (!renderer?.draw(list, view, grounds)) software(list, view, grounds);
   const now = performance.now();
-  if (mode === 'heatmap') drawHeat(visible, now);
+  if (mode === 'heatmap') drawHeat(visible);
   else {
     for (const robot of visible) path(robot);
     perimeter(now);

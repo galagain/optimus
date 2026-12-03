@@ -32,10 +32,9 @@
         <span><i style="background:#6858b2"></i>Passe dessous</span><span><i style="background:#60803e"></i>Franchissable</span>
       </div>
       <div class="group" id="legend-rgb" role="status" hidden></div>
-      <div class="group" id="legend-heatmap" aria-label="Heat map : sol mesuré par le LiDAR, du plus récent au plus ancien, et son champ théorique" hidden>
+      <div class="group" id="legend-heatmap" aria-label="Heat map : sol mesuré par le LiDAR depuis le début de la carte, du moins mesuré au plus mesuré, et son champ théorique" hidden>
         <span><i class="field" aria-hidden="true"></i>Champ théorique</span>
-        <span><i style="background:#71e0ce" aria-hidden="true"></i>Mesure récente</span>
-        <span><i style="background:#407970" aria-hidden="true"></i>Mesure ancienne</span>
+        <span>Peu mesuré<i class="ramp" aria-hidden="true"></i>Très mesuré</span>
         <span id="heat-note" role="status">Chargement…</span>
       </div>
       <div class="group" id="scale" role="img" aria-label="Échelle d’élévation" hidden>
@@ -144,7 +143,7 @@
         >Visualisation sémantique</button>
       <button data-mode="robot">Robots</button>
       <button data-mode="heatmap" aria-pressed="false"
-        title="Le sol que le LiDAR mesure à l’instant ; le pointillé borne ce qu’il pourrait mesurer"
+        title="Où le LiDAR a le plus mesuré le sol depuis le début de la carte ; le pointillé borne ce qu’il pourrait mesurer à l’instant"
         >Heat map</button>
     </div>
   </div>
