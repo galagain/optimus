@@ -34,6 +34,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
+| `GET /api/passages` | Passages récents par robot dans le repère de sa carte. Le JSON fournit la scène, la taille de case, la demi-vie et, pour chaque robot, son époque et ses cases `[indice x, indice y, hauteur en m, score]`. |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
@@ -169,6 +170,15 @@ une modification.
   noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
   *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
   leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
+- **Passages.** Le bouton *Passages* colore le sol sous les robots visibles.
+  Chaque entrée observée dans une case de 50 cm ajoute un passage. Un arrêt
+  laisse la trace pâlir. Un retour ou un deuxième robot au même endroit
+  renforce la couleur du turquoise vers l’ambre. Le score diminue de moitié
+  toutes les 30 secondes de temps réel. Seules les cases visitées au cours des
+  quatre dernières minutes sont affichées. Le serveur garde ces visites en
+  mémoire pour les spectateurs qui ouvrent la vue en cours de route.
+  Un recalage complet ou une réinitialisation de la carte d'un robot efface
+  les traces de ce robot. Un changement de scène repart avec une carte vierge.
 - **Caméra de la vue.** Elle suit la carte qui grandit tant qu'on ne l'a pas
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son

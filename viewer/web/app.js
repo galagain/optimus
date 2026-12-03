@@ -22,6 +22,7 @@ let missionRows = null, missionMesh = null, missionVersion = 0, missionLoading =
 let missionFor = null;              // the robot whose body the exploration map is drawn for
 let minimap = null;                 // the raster shown top right, with its screen-to-world mapping
 const rasters = {};                 // minimap rasters, rebuilt only when their data changes
+let passages = null, passageRequest = null, nextPassagePoll = 0;
 let listed = false;                 // robot list shown (click on the title)
 try { listed = localStorage.getItem('optimus-robots') === '1'; } catch (error) { /* private browsing */ }
 let zoom = 12, center = [0, 0, 0], azimuth = Math.PI / 4, elevation = .7;
@@ -104,8 +105,8 @@ function options() {
   const [low, high] = heightRange(), surface = mode === 'elevation' || mode === 'explore';
   return {...basis(), width, height, zoom, center, low, high, contour: contourStep(low, high),
           far: Math.max(20, Math.hypot(width, height) / zoom),
-          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3, semantic: 3}[mode],
-          noTrace: mode === 'explore',   // past motion would clutter the exploration map
+          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3, semantic: 3, passages: 3}[mode],
+          noTrace: mode === 'explore' || mode === 'passages',
           // The terrain surface replaces the ground points in the elevation and exploration views.
           hide: [0, 1, 2, 3].map(k => hidden.has(k) || (surface && k === 1 && terrains(shown()).length > 0))};
 }
@@ -194,6 +195,60 @@ function software(list, view, grounds) {
   buffer.getContext('2d').putImageData(image, 0, 0);
   ctx.drawImage(buffer, 0, 0, w, h);
 }
+// This layer uses only the robot positions placed by the map workers. The server
+// keeps their recent visits even when nobody has this view open.
+async function loadPassages() {
+  if (passageRequest || performance.now() < nextPassagePoll || document.hidden) return;
+  const request = passageRequest = {};
+  nextPassagePoll = performance.now() + 1000;
+  try {
+    const response = await fetch('/api/passages', {signal: AbortSignal.timeout(3500)});
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (passageRequest !== request || data.scene !== scene) return;
+    passages = {...data, received: performance.now()};
+    $('passage-note').textContent = 'Demi-vie ' + data.half_life_s + ' s';
+  } catch {
+    if (passageRequest === request) $('passage-note').textContent = 'Données indisponibles';
+  } finally {
+    if (passageRequest === request) passageRequest = null;
+    requestDraw();
+  }
+}
+
+function drawPassages(visible, now) {
+  if (!passages) return;
+  const included = visible.filter(robot => passages.robots[robot.id]?.epoch === robot.epoch);
+  const key = JSON.stringify(included.map(robot => robot.id));
+  if (passages.selection !== key) {
+    const cells = new Map();
+    for (const robot of included) for (const [i, j, z, value] of passages.robots[robot.id].cells) {
+      const id = i + ',' + j;
+      const tile = cells.get(id);
+      if (tile) { tile.value += value; tile.heightSum += value * z; }
+      else cells.set(id, {x: i * passages.cell_m, y: j * passages.cell_m, value, heightSum: value * z});
+    }
+    passages.selection = key;
+    passages.tiles = Array.from(cells.values());
+  }
+  const axes = basis(), size = passages.cell_m;
+  const fade = 2 ** (-(now - passages.received) / (1000 * passages.half_life_s));
+  ctx.save();
+  for (const {x, y, value, heightSum} of passages.tiles) {
+    const score = value * fade;
+    if (score < .015) continue;
+    const z = heightSum / value;
+    const mix = Math.min(1, Math.max(0, (score - 1) / 2));
+    ctx.fillStyle = `rgb(${Math.round(77 + 172 * mix)}, ${Math.round(194 + 6 * mix)}, ${Math.round(195 - 75 * mix)})`;
+    ctx.globalAlpha = .9 * Math.min(1, score);
+    ctx.beginPath();
+    ctx.moveTo(...project([x, y, z], axes)); ctx.lineTo(...project([x + size, y, z], axes));
+    ctx.lineTo(...project([x + size, y + size, z], axes)); ctx.lineTo(...project([x, y + size, z], axes));
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
 function path(robot) {
   const trail = robot.trail;
   if (!trail || trail.length < 2) return;
@@ -671,12 +726,15 @@ function draw() {
   ctx.clearRect(0, 0, width, height);
   const view = options(), list = layers(visible), grounds = terrains(visible);
   if (!renderer?.draw(list, view, grounds)) software(list, view, grounds);
-  for (const robot of visible) path(robot);
   const now = performance.now();
-  perimeter(now);
-  tasks(now);
-  // With a watch, each person is drawn once, as the contact the fleet agreed on.
-  if (watch) contacts(now); else for (const robot of visible) objects(robot, now);
+  if (mode === 'passages') drawPassages(visible, now);
+  else {
+    for (const robot of visible) path(robot);
+    perimeter(now);
+    tasks(now);
+    // With a watch, each person is drawn once, as the contact the fleet agreed on.
+    if (watch) contacts(now); else for (const robot of visible) objects(robot, now);
+  }
   for (const robot of visible) marker(robot, visible.length > 1);
   explored();
   drawMinimap(visible);
@@ -688,6 +746,7 @@ function draw() {
   $('semantic-legend').hidden = mode !== 'semantic';
   $('legend-explore').hidden = mode !== 'explore';
   $('legend-rgb').hidden = mode !== 'rgb';
+  $('legend-passages').hidden = mode !== 'passages';
   if (mode === 'rgb') {
     const painted = visible.reduce((sum, r) => sum + (r.rgbData?.length || 0) / 4, 0);
     const watching = visible.some(r => r.camera?.live);
@@ -977,6 +1036,7 @@ function cards() {
 }
 function refresh() {
   for (const button of document.querySelectorAll('[data-mode]')) button.classList.toggle('on', button.dataset.mode === mode);
+  document.querySelector('[data-mode=passages]').setAttribute('aria-pressed', String(mode === 'passages'));
   for (const button of document.querySelectorAll('[data-class]')) {
     const on = !hidden.has(Number(button.dataset.class));
     button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on));
@@ -1101,6 +1161,7 @@ async function loadMap(robot) {
 // The server changed scene: nothing of the previous one may stay on the page.
 function forget() {
   cancelSemantic();
+  passages = passageRequest = null; nextPassagePoll = 0;
   store.clear(); muted.clear(); robots = []; focus = null; selected = null;
   $('robots').replaceChildren();
   mission = null; missionRows = null; missionMesh = null; missionVersion = 0; watch = null;
@@ -1135,6 +1196,7 @@ async function poll() {
       return Object.assign(robot, status);
     });
     connected = true;
+    if (mode === 'passages') loadPassages();
     for (const robot of robots) loadMap(robot);
     loadMission();
     await Promise.all(robots.filter(r => r.version !== r.scanVersion).map(r => loadCloud(r, 'scan')));
@@ -1156,6 +1218,11 @@ $('fit').onclick = () => { focus = null; refresh(); fit(); };
 function setMode(next) {
   if (mode === 'semantic' && next !== mode) cancelSemantic();
   mode = next;
+  if (mode === 'passages') {
+    if (!passages) $('passage-note').textContent = 'Chargement…';
+    loadPassages();
+  }
+  else { passages = passageRequest = null; nextPassagePoll = 0; }
   pollSemantic();
   if (mode === 'explore' && missionRows && !missionMesh) missionMesh = terrainMesh(missionRows, mission?.cell || .25, true);
   refresh();

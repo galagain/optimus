@@ -192,6 +192,9 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
                  animation: beat 1s ease-in-out infinite; }
 #scale { align-items: center; gap: 8px; padding: 0 6px; color: var(--muted); font-size: 12px;
          font-variant-numeric: tabular-nums; }
+#legend-passages { flex-wrap: wrap; gap: 6px; padding: 0 6px; color: var(--muted); font-size: 12px; }
+#legend-passages i { width: 42px; height: 6px; border-radius: 3px; background: linear-gradient(90deg, #4dc2c3, #f9c878); }
+#passage-note { padding-left: 6px; border-left: 1px solid var(--line); }
 #scale .ramp { width: 96px; height: 6px; border-radius: 3px;
                background: linear-gradient(90deg, #1e2c58, #247696, #76c6a8, #f4f0d4); }
 

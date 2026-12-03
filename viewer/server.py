@@ -36,6 +36,7 @@ from assistant.openai_client import OpenAIError
 from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
+from viewer.passages import CELL_M, HALF_LIFE_S
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
@@ -197,6 +198,11 @@ class Handler(BaseHTTPRequestHandler):
                                    viewer=dict(local=self.may_command(), light=spectator,
                                                assistant=ASSISTANT_ON), scene=scene,
                                    scenes=SCENE_LIST),
+                              allow_nan=False).encode()
+            content_type = 'application/json; charset=utf-8'
+        elif path == '/api/passages':
+            data = json.dumps(dict(scene=scene, cell_m=CELL_M, half_life_s=HALF_LIFE_S,
+                                   robots={rid: worker.passage_snapshot() for rid, worker in WORKERS.items()}),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
         elif path == '/api/explore/map':
