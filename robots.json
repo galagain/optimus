@@ -90,6 +90,37 @@
       "history_max_scans": 120,
       "cmd_vel_topic": "cmd_vel",
       "explore": true
+    },
+    {
+      "id": "sim-patrol",
+      "name": "Sim · Patrol",
+      "color": "#ff8fa3",
+      "body": "hunter_2",
+      "source": "zenoh",
+      "camera": true,
+      "endpoint": "tcp/192.168.1.107:7447",
+      "key_prefix": "patrol",
+      "topic": "point_cloud",
+      "tf_topic": "tf",
+      "tf_static_topic": "tf_static",
+      "odom_topic": "odom",
+      "frame": "world",
+      "base_frame": "patrol/base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "ground_angle_deg": 15,
+      "ground_passes": 5,
+      "ground_repetitions": 5,
+      "dynamic_ratio": 0.5,
+      "cache_radius_m": 30,
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "history_seconds": 10,
+      "history_max_scans": 120
     }
   ],
   "ground_workers": 3,

@@ -65,7 +65,11 @@ du pont avant de chercher ailleurs — jamais avec un abonnement à `**`, qui ti
 aussi les images. Simulation ouverte mais à l'arrêt, ses clés restent déclarées et
 seules ses transformations statiques arrivent — ni `clock`, ni odométrie, ni nuage
 (constaté le 3 décembre) : les robots restent « En attente du LiDAR » jusqu'à ce
-qu'elle joue.
+qu'elle joue. Un Patrol y a été annoncé le 3 décembre : `robots.json` le prévoit
+(`sim-patrol`, en lecture seule) sous `patrol/…`, sur le modèle des deux autres
+(`patrol/point_cloud`, `patrol/odom`, `patrol/tf`, `patrol/tf_static`, repère
+`patrol/base_link`). Ce jour-là le routeur ne publiait aucune clé pour lui : noms à
+confirmer quand il publiera (`@/*/router/publisher/**` les liste sans rien tirer).
 
 **Le Scout simulé n'est pas commandé** (`robots.json`, sans `cmd_vel_topic`). Son
 espace de noms est celui du Scout physique, et le 3 décembre 2026 le routeur de la
