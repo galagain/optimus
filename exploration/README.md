@@ -240,7 +240,20 @@ de cela n'est encore roulé sur le vrai robot.
 Les arrêts du § 3 valent aussi, avec deux différences :
 
 - ce qui gêne est cherché dans le sens de la marche, donc derrière le robot quand il
-  recule ;
+  recule, et le long du trajet : le corps (un rectangle de la largeur du couloir) est posé
+  tous les 0,1 m sur la suite de la branche, à partir de la pose réelle du robot. Sur une
+  ligne droite c'est le couloir du § 3. Dans un virage, ce couloir droit regardait à
+  l'extérieur, où le robot ne va pas, et pas à l'intérieur, où passe son flanc ; près de
+  la main courante d'une balustrade vitrée, son coin accrochait la rampe dès que le cap
+  n'était pas parallèle (le Patrol, 3 déc. 2026 : retours à 0,35–0,42 m de l'axe, 1,1 à
+  1,2 m devant, « Obstacle devant » dans une allée libre). Le couloir s'arrête à la fin
+  de la branche, où le robot s'arrête ;
+- ce qui reste 3 s sur le passage est marqué là où sont les retours (un disque de 0,15 m
+  par carré de 0,1 m qui en contient) et non plus par un disque de 0,4 m autour de leur
+  milieu : avec les 0,45 m gardés aux obstacles, ce disque interdisait 0,85 m et fermait
+  une allée de 2 m pour une rampe frôlée. Une marque tombe dès que le robot qui l'a
+  posée, resté à moins de 0,5 m de là, n'y voit plus rien pendant 2 s (une personne
+  partie) ; sinon à son échéance (15 s, 2 min pour ce qui ne bouge pas) ;
 - un robot coincé ne recule pas à l'aveugle : l'endroit est marqué, son trajet
   abandonné, et le suivant part d'où il est, en arrière si c'est la sortie.
 

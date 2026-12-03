@@ -136,6 +136,7 @@ class Follower:
         self.arcs = [Arc(before, after) for before, after in zip(route, route[1:])]
         self.leg_last = self.legs()
         self.reached = 0          # index of the arc the robot is on (and of the pose it starts at)
+        self.covered = 0.0        # metres the robot has covered along that arc (set by `follow`)
         self.curvature = None     # curvature of the last command; None: none sent on this leg
         self.speed = 0.0          # speed of the last command, without its sign
         self.wheels = 0.0         # steering angle the wheels were last asked for (a halt: straight)
@@ -222,6 +223,34 @@ class Follower:
             total += self.arcs[index].length
         return total
 
+    def poses_ahead(self, x, y, yaw, distance, spacing_m):
+        """Where the middle of the robot goes over the next `distance` metres when it drives
+        the shape of its leg from the pose (x, y, yaw) it has now: [(x, y, yaw), ...], one
+        every `spacing_m`. From its own pose, not from the route: what matters to the live
+        checks is where the body really goes. The poses end with the leg, where it stops."""
+        axle_x, axle_y = rear_axle(x, y, yaw, self.axle_to_centre_m)
+        index = min(self.reached, len(self.arcs) - 1)
+        last = self.leg_last[index]
+        at = self.covered
+        left = distance
+        poses = []
+        while left > 1e-9:
+            arc = self.arcs[index]
+            piece = min(spacing_m, left, arc.length - at)
+            if piece > 1e-9:
+                axle_x, axle_y, yaw = arc_end(axle_x, axle_y, yaw, arc.curvature, arc.gear * piece)
+                middle_x = axle_x + self.axle_to_centre_m * math.cos(yaw)
+                middle_y = axle_y + self.axle_to_centre_m * math.sin(yaw)
+                poses.append((middle_x, middle_y, yaw))
+                left -= piece
+                at += piece
+            if arc.length - at <= 1e-9:
+                if index == last:
+                    break
+                index += 1
+                at = 0.0
+        return poses
+
     def steering(self, axle_x, axle_y, yaw, covered, place, gear):
         """Curvature to drive, or None when the robot's heading is too far from its route's.
         Positive = the yaw grows (turn to the left), in either gear."""
@@ -285,6 +314,7 @@ class Follower:
         """
         axle_x, axle_y = rear_axle(x, y, yaw, self.axle_to_centre_m)
         gap, covered, place = self.advance(axle_x, axle_y)
+        self.covered = covered
         if gap > OFF_ROUTE_M:
             return 0.0, 0.0, 'off_route'
         arc = self.arcs[self.reached]

@@ -135,6 +135,11 @@ CAR_DECELERATION_MPS2 = 0.8      # planned slowdowns (a turn, the end of a leg);
 BLOCKED_AFTER_S = 3.0            # something stays in the way that long: its place is marked
 BLOCKED_STATIC_S = 120.0         # how long a place found blocked is avoided...
 BLOCKED_MOVING_S = 15.0          # ... when only moving objects stood there: people move on
+BLOCKED_MARK_M = 0.15            # what is avoided around each return found in the way...
+BLOCKED_MARK_STEP_M = 0.1        # ... one mark for each square of this side that holds returns
+BLOCKED_GONE_S = 2.0             # a mark is dropped once its place has been empty that long...
+BLOCKED_LOOK_M = 0.5             # ... for the robot that laid it, if it has moved less than this
+CORRIDOR_STEP_M = 0.1            # the body is laid every 0.1 m of the route ahead (live check)
 GIVEWAY_REACH_M = 2.5            # a moving object closer than this, ahead, makes a robot wait
 GIVEWAY_HALF_WIDTH_M = 1.5       # ... when it is less than this to the side of its way
 GIVEWAY_CONFIRM_S = 0.3          # ... and has stayed in its way this long
@@ -293,6 +298,62 @@ def returns_in_the_way(cloud, ground_z, pose, direction, start_m, reach_m, half_
     at_body_height = (height > band[0]) & (height < band[1])
     not_ground = cloud[:, 3] != GROUND_CLASS
     return cloud[in_corridor & at_body_height & not_ground]
+
+
+def returns_on_the_route(cloud, ground_z, pose, direction, start_m, poses, half_width_m,
+                         band=(BODY_LOW_M, BODY_HIGH_M)):
+    """Rows of `cloud` (x, y, z, class) that the body would touch along its route.
+
+    pose: (x, y, yaw) of the middle of the robot now; poses: [(x, y, yaw), ...] of its middle
+    over the next metres of its route (car.Follower.poses_ahead). The body is taken as a
+    rectangle `start_m` long to the front and to the rear of its middle and `half_width_m`
+    wide to each side, laid at each of these poses. As in returns_in_the_way, only what
+    stands beyond `start_m` now counts (ahead, or behind in reverse), ground points do not,
+    nor what is outside the `band` of heights; on a straight route the two functions give
+    the same returns. In a bend the straight corridor looks outside the bend, where the
+    robot does not go, and not inside it, where its flank passes."""
+    x, y, yaw = pose
+    if len(poses) == 0:
+        return cloud[:0]
+    farthest = 0.0
+    for pose_x, pose_y, _ in poses:
+        farthest = max(farthest, math.hypot(pose_x-x, pose_y-y))
+    box = farthest+start_m+half_width_m
+    near = (np.abs(cloud[:, 0]-x) < box) & (np.abs(cloud[:, 1]-y) < box)
+    cloud = cloud[near]
+    dx = cloud[:, 0] - x
+    dy = cloud[:, 1] - y
+    along = (dx * math.cos(yaw) + dy * math.sin(yaw)) * direction
+    height = cloud[:, 2] - ground_z
+    at_body_height = (height > band[0]) & (height < band[1])
+    not_ground = cloud[:, 3] != GROUND_CLASS
+    cloud = cloud[(along > start_m) & at_body_height & not_ground]
+    touched = np.zeros(len(cloud), dtype=bool)
+    for pose_x, pose_y, pose_yaw in poses:
+        dx = cloud[:, 0] - pose_x
+        dy = cloud[:, 1] - pose_y
+        ahead = dx * math.cos(pose_yaw) + dy * math.sin(pose_yaw)
+        aside = -dx * math.sin(pose_yaw) + dy * math.cos(pose_yaw)
+        touched |= (np.abs(ahead) < start_m) & (np.abs(aside) < half_width_m)
+    return cloud[touched]
+
+
+def blocked_marks(hits, expiry, robot_id, stood):
+    """The places to avoid for returns found in the way (rows x, y, z, class): a small
+    disc on each square of BLOCKED_MARK_STEP_M that holds one, as (x, y, radius, expiry,
+    watch) for Explorer.blocked. One disc of 0.4 m around their middle, plus the distance
+    kept from every obstacle, closed an aisle of 2 m for a handrail that the edge of the
+    corridor brushed (the Patrol, 3 Dec 2026).
+
+    watch: who laid the mark and from where (`robot_id`, `stood` = its x, y), and since
+    when that robot sees the place empty (Explorer.seen_empty)."""
+    squares = np.unique(np.round(hits[:, :2]/BLOCKED_MARK_STEP_M).astype(int), axis=0)
+    marks = []
+    for column, row in squares:
+        watch = dict(robot=robot_id, stood=stood, quiet_since=None)
+        marks.append((float(column*BLOCKED_MARK_STEP_M), float(row*BLOCKED_MARK_STEP_M),
+                      BLOCKED_MARK_M, expiry, watch))
+    return marks
 
 
 def car_cost(grid, cost, x, y):
@@ -1241,7 +1302,7 @@ class Explorer:
                 robots.append(dict(id=worker.config['id'], pose=worker.pose, trail=list(worker.trail),
                                    radius_m=radius_m))
         now = time.monotonic()
-        self.blocked = [b for b in self.blocked if b[3] is None or b[3] > now]
+        self.blocked = self.marks_left(now)
         if self.origin is None:
             first = next((r['pose'] for r in robots if r['id'] in self.tasks and r['pose']), None)
             self.origin = tuple(config['origin'][:2]) if config['origin'] else first[:2] if first else None
@@ -1997,10 +2058,15 @@ class Explorer:
         if math.isnan(ground_z):
             ground_z = z - 0.3
         radius = task.body['robot_radius_m']
+        start = radius - 0.1
         reach = radius + 0.3 + 0.6 * abs(linear)
         half_width = corridor_half_width_m(task.body)
-        hits = returns_in_the_way(cloud, ground_z, (x, y, yaw), direction,
-                                  radius - 0.1, reach, half_width, body_band(task.body))
+        # the body along the next metres of the route, not a box straight ahead: in a bend,
+        # or beside a handrail the heading is not quite parallel to, the box caught what
+        # the robot was not going to touch (the Patrol, 3 Dec 2026)
+        poses = task.follower.poses_ahead(x, y, yaw, reach - start, CORRIDOR_STEP_M)
+        hits = returns_on_the_route(cloud, ground_z, (x, y, yaw), direction, start, poses,
+                                    half_width, body_band(task.body))
         if len(hits) < 3:
             task.blocked_since = None
             return False
@@ -2008,9 +2074,70 @@ class Explorer:
             task.blocked_since = stamp
         if stamp - task.blocked_since > BLOCKED_AFTER_S:
             expiry = time.monotonic() + blocked_memory_s(hits)
-            self.blocked.append((float(hits[:, 0].mean()), float(hits[:, 1].mean()), 0.4, expiry))
+            self.blocked.extend(blocked_marks(hits, expiry, task.worker.config['id'], (x, y)))
             task.blocked_since = None
         return True
+
+    def marks_left(self, now):
+        """The places still to avoid: those whose time has not run out, less the marks of a
+        live scan that the robot which laid them now sees empty."""
+        looks = {}
+        left = []
+        for mark in self.blocked:
+            if mark[3] is not None and mark[3] <= now:
+                continue
+            if len(mark) > 4 and self.seen_empty(mark, looks):
+                continue
+            left.append(mark)
+        return left
+
+    def look(self, robot_id):
+        """What a robot sees around itself now, for seen_empty: (x, y, stamp of its scan,
+        rows x, y of the returns at the height of its body); None without a scan or a pose."""
+        task = self.tasks.get(robot_id)
+        if task is None:
+            return None
+        worker = task.worker
+        pose = worker.source.latest_pose()
+        with worker.state_lock:
+            scan, scan_stamp = worker.scan_bytes, worker.scan_stamp
+        if pose is None or scan_stamp is None or len(scan) < 16:
+            return None
+        x, y, z = pose[:3]
+        cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
+        reach = BLOCKED_LOOK_M + 3.0         # marks are laid within 1.5 m of the robot
+        cloud = cloud[(np.abs(cloud[:, 0]-x) < reach) & (np.abs(cloud[:, 1]-y) < reach)]
+        ground_z = float(worker.cache.ground_at([[x, y]], 3.0)[0])
+        if math.isnan(ground_z):
+            ground_z = z - 0.3
+        low, high = body_band(task.body)
+        height = cloud[:, 2] - ground_z
+        standing = cloud[(height > low) & (height < high) & (cloud[:, 3] != GROUND_CLASS)]
+        return x, y, scan_stamp, standing[:, :2]
+
+    def seen_empty(self, mark, looks):
+        """True once the robot that laid `mark` has had no return there for BLOCKED_GONE_S
+        of its scans. It must still stand where it was (BLOCKED_LOOK_M): the same rays reach
+        the place, so no return means that what stood there has gone; from elsewhere the
+        place could be hidden, or between two rings. `looks`: what each robot sees, read
+        once per planning cycle."""
+        x, y, radius, _, watch = mark
+        robot_id = watch['robot']
+        if robot_id not in looks:
+            looks[robot_id] = self.look(robot_id)
+        seen = looks[robot_id]
+        if seen is None:
+            return False
+        robot_x, robot_y, stamp, standing = seen
+        stood_x, stood_y = watch['stood']
+        moved = math.hypot(robot_x-stood_x, robot_y-stood_y)
+        there = np.hypot(standing[:, 0]-x, standing[:, 1]-y) < radius
+        if moved > BLOCKED_LOOK_M or there.any():
+            watch['quiet_since'] = None
+            return False
+        if watch['quiet_since'] is None or stamp < watch['quiet_since']:
+            watch['quiet_since'] = stamp
+        return stamp - watch['quiet_since'] >= BLOCKED_GONE_S
 
     def car_stuck(self, task, stamp, x, y, yaw, direction):
         """True when the robot has been told to move one way for CAR_STUCK_S seconds of its
