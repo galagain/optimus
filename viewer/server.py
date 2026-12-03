@@ -25,15 +25,18 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import urllib.parse
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import project
+from bodies import load_scene
 from assistant.agent import Assistant
 from assistant.openai_client import OpenAIError
 from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
+from viewer.passages import CELL_M, HALF_LIFE_S
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
@@ -102,7 +105,7 @@ def connect(configs, pool):
 def open_scene(name):
     """Start the robots and the exploration of a scene; they become the ones served."""
     global SCENE, WORKERS, SOURCES, EXPLORER, WATCH
-    config = json.loads((ROOT/SCENES[name]).read_text())
+    config = load_scene(ROOT/SCENES[name])     # each robot with the body of its model
     workers, sources = connect(config['robots'], POOL)
     explorer = Explorer(workers, config.get('exploration'))
     watch = Watch(workers, config['surveillance']) if config.get('surveillance') else None
@@ -156,6 +159,9 @@ def switch_scene(name):
 
 # The assistant one talks to (assistant/agent.py): it gives orders to the robots of the
 # scene being shown, through the exploration, as the buttons of the page do.
+# OPTIMUS_ASSISTANT=0 turns it off: no button on the page, no /api/assistant (the Patrol,
+# whose operator does not want it, 3 Dec 2026).
+ASSISTANT_ON = os.environ.get('OPTIMUS_ASSISTANT', '1') != '0'
 ASSISTANT = Assistant(ROOT/'.env.assistant', lambda: (WORKERS, EXPLORER, SCENE, SCENE_LIST), switch_scene,
                       env=(ROOT/'.env', ROOT.parent/'.env'))
 AUDIO_MOST = 8 << 20       # bytes of one recording (a minute of speech is well under 1 MB)
@@ -189,12 +195,20 @@ class Handler(BaseHTTPRequestHandler):
                 exploration['map_version'] -= exploration['map_version'] % REMOTE_EXPLORE_EVERY
             data = json.dumps(dict(robots=[worker.status(light=spectator) for worker in WORKERS.values()],
                                    exploration=exploration, watch=WATCH.status() if WATCH else None,
-                                   viewer=dict(local=self.may_command(), light=spectator), scene=scene,
+                                   viewer=dict(local=self.may_command(), light=spectator,
+                                               assistant=ASSISTANT_ON), scene=scene,
                                    scenes=SCENE_LIST),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
+        elif path == '/api/passages':
+            data = json.dumps(dict(scene=scene, cell_m=CELL_M, half_life_s=HALF_LIFE_S,
+                                   robots={rid: worker.passage_snapshot() for rid, worker in WORKERS.items()}),
+                              allow_nan=False).encode()
+            content_type = 'application/json; charset=utf-8'
         elif path == '/api/explore/map':
-            data, version = EXPLORER.binary()
+            # ?robot=<id>: the map as that robot's body can drive it (exploration/explore.py)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            data, version = EXPLORER.binary(query.get('robot', [None])[0])
             headers = {'X-Version': str(version-version % REMOTE_EXPLORE_EVERY if spectator else version)}
             content_type = 'application/octet-stream'
         elif path.startswith('/api/camera/') or (path.startswith('/api/cloud/') and path.endswith('/rgb')):
@@ -240,6 +254,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ('/api/assistant', '/api/assistant/models'):
             # Settings of the assistant (the key itself never leaves this machine) and the
             # models its key may use. For those who may command only.
+            if not ASSISTANT_ON:
+                self.send_error(404)
+                return
             if not self.may_command():
                 self.send_error(403)
                 return
@@ -285,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
         /api/semantic {"robot": id, "since": revision the page has}.
         Only from the machine that runs the viewer, or from an operator's address."""
         path = self.path.split('?')[0]
-        if path.startswith('/api/assistant/'):
+        if path.startswith('/api/assistant/') and ASSISTANT_ON:
             return self.assistant_request(path)
         if path not in ('/api/explore', '/api/scene', '/api/semantic'):
             self.send_error(404)
@@ -440,7 +457,7 @@ if __name__ == '__main__':
     if len(sys.argv) > 1:
         first = next((name for name, file in SCENES.items() if file == sys.argv[1]), 'live')
         SCENES[first] = sys.argv[1]
-    config = json.loads((ROOT/SCENES[first]).read_text())
+    config = load_scene(ROOT/SCENES[first])
     POOL = ground_pool(config.get('ground_workers',3))
     warmups = [POOL.submit(calculate_ground,np.empty((0,3)),np.zeros(3),{})
                for _ in range(config.get('ground_workers',3))]

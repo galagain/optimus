@@ -57,7 +57,8 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   cesse est du feuillage ; une cellule dynamique isolée est du bruit.
   La dernière décision est gardée quand la cellule sort de la fenêtre
   (`latch_labels`).
-- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm). Par colonne : la
+- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm ; 12,5 cm pour le Patrol, la
+  même pour tous les robots d'une scène : leurs colonnes sont fusionnées case à case). Par colonne : la
   hauteur du sol, le sommet des objets statiques, et deux **évidences d'obstacle**
   de 0 à 8, pour deux usages (voir [exploration/README.md](../exploration/README.md), § 1).
   - **Ce qui s'y tient maintenant** (`live`). Elle monte quand un scan trouve des
@@ -101,6 +102,34 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   derniers disent à eux seuls : la hauteur la plus basse sur laquelle ils
   s'accordent, et une évidence calculée comme `live` mais partie de zéro au plus
   ancien de ces scans. C'est la matière de la vue de chaque robot.
+- **Tranches de hauteur** : les deux évidences, comptées aussi séparément dans huit
+  tranches au-dessus du sol local (0,10 / 0,20 / 0,35 / 0,50 / 0,70 / 1,00 / 1,30 /
+  1,80 / 2,50 m, `kSliceEdges`), pour que chaque robot lise ce qui le gêne (`max_step_m`,
+  `height_m` ; exploration) : le Patrol s'arrête devant un câble de 0,15 m que la bande
+  unique ne voit pas, un quadrupède passe sous une table. Mêmes règles, tranche par
+  tranche : `live` monte et descend scan à scan, ce qui reste demande 2 s de retours dans
+  la colonne, et un rayon qui traverse l'endroit les efface. Sans sol connu autour, un
+  retour plus bas que le capteur compte dans toutes les tranches : un obstacle pour tous.
+  `columns(score)` les rend en masques (bit k : tranche k au moins à `score`) ;
+  `local_columns(n, score)` aussi, pour la vue locale. Ce qu'un objet bas demande en plus
+  (un lidar à quelques mètres ne le touche qu'avec une nappe à la fois, le sol à côté est
+  dans la même colonne, et plus près que 2,2 m aucune nappe ne l'atteint) : les tranches
+  se mesurent depuis le sol le plus bas à 0,5 m autour (vu de loin, le dessus de l'objet
+  passe pour du sol et soulève celui de sa colonne) ; `live` ne baisse sur du sol seul
+  qu'après 4 scans sans retour ; ce qui reste y entre après 2 s de retours quel que soit
+  le vote, et le sol ne l'efface que vu à hauteur du sol (sous la première tranche : le
+  dessus d'un chemin de câbles vu de loin passe pour du sol) ; un rayon qui traverse
+  l'endroit l'efface aussi, à moins de 3 m seulement si ce qui était là était haut
+  (hauteur moyenne d'au moins 0,35 m : un rayon visé sur un objet bas passe par-dessus).
+  Sur un essai simulé (le Patrol fonce à 0,4 m/s vers un chemin de câbles de 0,15 m),
+  l'obstacle apparaît à 2,4 m du pare-chocs et reste entier jusqu'au bout ; avant, il
+  n'apparaissait jamais, puis, avec les seules tranches, à moitié. Une première version
+  ignorait tout sol pour ce qui reste et n'effaçait rien à moins de 3 m : une personne
+  arrêtée 2 s devant le Patrol garé restait sur sa carte après son départ (simulé : 27
+  cases 19 s après, 1 avec les deux règles ci-dessus).
+- **Vu à travers** : seules les colonnes qui ont une évidence sont visitées (l'ensemble
+  `standing`), et non plus toutes celles d'un carré de 60 m de côté à chaque scan
+  (58 000 recherches avec des cases de 25 cm, 231 000 avec des cases de 12,5 cm).
 - **Correction du sol** (`ground_refine`) : un point « sol » 0,5 m au-dessus du
   terrain déjà établi est retiré, un point posé dessus est ajouté.
 - **Publication** : à l'instantané, ce qui a été enregistré à hauteur de corps là où

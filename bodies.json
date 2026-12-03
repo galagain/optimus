@@ -1,0 +1,37 @@
+{
+  "_comment": "Gabarits des modèles de robots. Un robot de robots*.json désigne le sien par \"body\": \"hunter_2\" ; les clés de son entrée passent devant celles du gabarit. Les clés en \"_\" sont des notes. Voir README.md, « Gabarits ».",
+  "hunter_2": {
+    "_source": "AgileX Hunter 2.0 : manuel utilisateur (longueur 0,98 m, largeur 0,745 m, garde au sol 0,105 m, châssis nu 0,38 m de haut). Rayon de braquage mesuré sur le Patrol (2 déc. 2026). Cercles : quatre de 0,40 m couvrent le châssis roues droites (demi-largeur 0,3725 m) ; à fond de braquage le coin d'une roue avant dépasse de 5 cm (0,449 m de l'axe), pris sur safety_m. Les trois cercles de 0,45 m d'avant couvraient les roues braquées et demandaient 5 cm de plus de chaque côté partout (3 déc. 2026).",
+    "_a_regler": "height_m dans l'entrée du robot : la hauteur avec ce qui est monté dessus. max_slope_deg : pente maximale du manuel, non reportée ici (22° par défaut).",
+    "steering": "ackermann",
+    "turn_radius_m": 1.6,
+    "full_lock_radius_m": 1.35,
+    "axle_to_centre_m": 0.325,
+    "body_circles_m": [-0.02, 0.21, 0.44, 0.67],
+    "body_radius_m": 0.40,
+    "robot_radius_m": 0.65,
+    "width_m": 0.745,
+    "safety_m": 0.10,
+    "max_step_m": 0.10,
+    "reverse_speed_mps": 0.25
+  },
+  "scout_2": {
+    "_source": "AgileX Scout 2.0 : 0,93 × 0,70 × 0,35 m, garde au sol 0,135 m, tourne sur place (fiche du constructeur, à vérifier sur votre modèle : un Scout Mini est plus petit).",
+    "_a_regler": "height_m dans l'entrée du robot, avec le lidar monté dessus. max_step_m et max_slope_deg : à confirmer sur le robot.",
+    "robot_radius_m": 0.6,
+    "width_m": 0.70,
+    "safety_m": 0.10,
+    "max_step_m": 0.10,
+    "max_slope_deg": 20.0
+  },
+  "unitree_a2": {
+    "_source": "Unitree A2, quadrupède : debout 0,82 × 0,44 × 0,57 m, marche de 30 cm au plus, pente d'environ 45° (unitree.com/A2 et Generation Robots, consultés le 3 déc. 2026).",
+    "_a_regler": "Valeurs d'exploitation, en dessous des records de la fiche : marche 0,20 m, pente 30°, hauteur 0,60 m (0,57 m debout, plus ses lidars). Le rayon est la demi-diagonale du corps : il tourne sur place.",
+    "robot_radius_m": 0.47,
+    "width_m": 0.44,
+    "safety_m": 0.10,
+    "height_m": 0.60,
+    "max_step_m": 0.20,
+    "max_slope_deg": 30.0
+  }
+}

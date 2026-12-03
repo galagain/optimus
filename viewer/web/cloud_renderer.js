@@ -8,8 +8,10 @@ const TRACE_RGB = [86, 38, 46];
 const HEIGHT_RGB = [[30, 44, 88], [36, 118, 150], [118, 198, 168], [244, 240, 212]];
 const ACCENT = '#ff4d5e';
 // Traversability classes of the exploration map: 1 free, 2 too close to an
-// obstacle, 3 obstacle, 4 too steep, 5 frontier (free, next to the unknown).
-const TRAVERSE_RGB = [[0, 0, 0], [30, 70, 80], [56, 60, 72], [198, 205, 214], [216, 148, 66], [140, 228, 240]];
+// obstacle, 3 obstacle, 4 too steep, 5 frontier (free, next to the unknown), 6 free
+// under something higher than the robot, 7 free over something it rolls over.
+const TRAVERSE_RGB = [[0, 0, 0], [30, 70, 80], [56, 60, 72], [198, 205, 214], [216, 148, 66],
+                      [140, 228, 240], [104, 88, 178], [96, 128, 62]];
 
 function hexRGB(hex) { return hex.match(/[a-f\d]{2}/gi).map(v => parseInt(v, 16)); }
 

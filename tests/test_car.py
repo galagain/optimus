@@ -210,14 +210,14 @@ def aisle(width_m, length_m, keep_out_m):
 
 class BodyTests(unittest.TestCase):
     def patrol_settings(self):
-        import json
         from pathlib import Path
-        scene = json.loads((Path(__file__).parents[1] / 'robots.patrol.json').read_text())
+        from bodies import load_scene
+        scene = load_scene(Path(__file__).parents[1] / 'robots.patrol.json')
         return scene['robots'][0], scene['exploration']
 
     def test_the_patrol_s_circles_cover_its_body(self):
-        robot, exploration = self.patrol_settings()
-        radius = exploration['body_radius_m']
+        robot, _ = self.patrol_settings()
+        radius = robot['body_radius_m']
         centres = robot['body_circles_m']
         rear = robot['axle_to_centre_m'] - BODY_LENGTH_M / 2
         for along in np.linspace(rear, rear + BODY_LENGTH_M, 50):

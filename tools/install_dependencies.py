@@ -5,11 +5,15 @@
 import hashlib
 import json
 from pathlib import Path
+import platform
+import sys
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 # (project, version, wheel file, SHA-256) — Python 3.12, Linux ARM64.
+WHEEL_MACHINE = 'aarch64'
+WHEEL_PYTHON = (3, 12)
 WHEELS = [
     ('scipy', '1.14.1', 'scipy-1.14.1-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl',
      '30ac8812c1d2aab7131a79ba62933a2a76f582d5dbbc695192453dae67ad6310'),
@@ -20,6 +24,15 @@ WHEELS = [
 
 
 def main():
+    # Elsewhere these wheels would hide a working SciPy of the system behind one that
+    # cannot load (a PC: x86_64, Python 3.10).
+    machine = platform.machine()
+    python = sys.version_info[:2]
+    if machine != WHEEL_MACHINE or python != WHEEL_PYTHON:
+        print(f'vendor/ not filled: its wheels are for Linux ARM64 and Python 3.12, this is '
+              f'{machine} with Python {python[0]}.{python[1]}. Install SciPy in this Python, '
+              f'and eclipse-zenoh for the robots received over Zenoh.')
+        return
     downloads = ROOT / 'downloads'
     downloads.mkdir(exist_ok=True)
     for project, version, filename, checksum in WHEELS:

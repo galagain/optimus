@@ -70,12 +70,11 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [tests/](tests/) | Tests automatiques de chaque partie | [tests/README.md](tests/README.md) |
 | [docs/](docs/) | Rapport de stage et documents historiques | [docs/README.md](docs/README.md) |
 
-À la racine : `robots.json` (les robots en direct), `robots.demo.json` (démo 1, le
-quartier), `robots.demo.car.json` (la démo 1 avec des robots voiture),
-`robots.camp.json` (démo 2, le bivouac), `robots.patrol.json` (le Patrol), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
-À la racine : `robots.json` (les robots en direct), `robots.irl.json` (les robots physiques), `robots.demo.json` (démo 1, le
-quartier), `robots.camp.json` (démo 2, le bivouac), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
-dépendances de `vendor/`).
+À la racine : `robots.json` (les robots en direct), `robots.irl.json` (les robots
+physiques), `robots.demo.json` (démo 1, le quartier), `robots.demo.car.json` (la démo 1
+avec des robots voiture), `robots.camp.json` (démo 2, le bivouac), `robots.patrol.json`
+(le Patrol), `bodies.json` (les gabarits des modèles de robots, ci-dessous), `run_local.sh`
+et `start.sh` (lancement), `project.py` (chemins du projet et dépendances de `vendor/`).
 
 ## Comment ça marche
 
@@ -135,6 +134,10 @@ Par robot, l'essentiel :
 | `sensor_height_m` | hauteur du lidar au-dessus du sol (0,74) : le sol sous le robot est connu, il n'est plus deviné dans le scan. Sans ce réglage il est deviné, ce qui suppose un lidar qui voit le sol tout près ; celui du Patrol ne le voit pas à moins de 2,8 m |
 | `ground_max_rise_deg`, `ground_rise_margin_m` | robot sur un sol construit (hall, parking) : n'est « sol » que ce qui reste à moins de `ground_rise_margin_m` (0,06 m) du plan sous le robot, plus ce qu'une inclinaison de `ground_max_rise_deg` (0,5°) ajoute avec la distance. Sans ces réglages, un objet vu là où le lidar ne voit pas le sol (avant 2,8 m, entre deux nappes, au-delà de 14 m) est pris pour une butte, et la carte se couvre de fausses pentes. Le prix : une rampe plus raide que cette inclinaison devient un obstacle ; sur un site à rampes ou en terrain naturel, monter `ground_max_rise_deg` ou retirer les deux réglages |
 | `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
+| `body` | le gabarit du modèle de robot dans `bodies.json` (`hunter_2`, `scout_2`, `unitree_a2`) : le robot en reçoit toutes les clés, celles écrites dans son entrée passent devant |
+| `robot_radius_m`, `body_radius_m`, `safety_m`, `width_m` | taille du robot pour la carte : cercle autour de lui, cercles d'un robot voiture, distance gardée aux obstacles au-delà, largeur (couloir des contrôles en direct). À défaut, ceux de `exploration` |
+| `max_step_m`, `height_m`, `max_slope_deg` | ce que le robot franchit (il roule ou marche sur ce qui est plus bas), ce sous quoi il passe (ce qui pend plus haut), la pente qu'il monte. Voir « Gabarits » ci-dessous |
+| `speed_mps` | vitesse de ce robot en exploration (à défaut, celle de `exploration`) |
 | `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
 | `camera` | active la caméra à la demande. Robot Zenoh : `true` (Scout et Husky dans Isaac Sim). Robot ROS : `{"image_topic", "info_topic", "lidar_calibration", "image_delay_s"}` (le Patrol, voir [sources/README.md](sources/README.md)) |
 | `scan_age_max_s` | sur une machine qui ne suit plus, un scan qui a attendu plus longtemps que cela (0,5 s) cède sa place au suivant : le robot roule sur ce que son lidar voit maintenant. `null` : tous les scans sont traités, quel que soit leur retard |
@@ -142,6 +145,29 @@ Par robot, l'essentiel :
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
 décrits dans [perception/README.md](perception/README.md).
+
+### Gabarits : `bodies.json`
+
+La carte est commune à la flotte, mais chaque robot la lit avec sa taille. Chaque colonne de
+la carte garde, par tranche de hauteur au-dessus du sol (0,10 / 0,20 / 0,35 / 0,50 / 0,70 /
+1,00 / 1,30 / 1,80 / 2,50 m), l'évidence qu'il s'y trouve quelque chose. Un robot n'est
+gêné que par les tranches comprises entre `max_step_m` et `height_m` : le quadrupède passe
+sous une table qui arrête le Patrol, le Patrol s'arrête devant un chemin de câbles que le
+quadrupède enjambe. Une tranche à cheval sur la limite compte en entier (une marche de
+0,15 m se lit à partir de 0,10 m). Chaque robot a sa propre carte de coût et sa propre vue
+locale, et la page montre celle du robot choisi, avec deux classes de plus : « Passe
+dessous » et « Franchissable ».
+
+Un gabarit par modèle, à corriger d'après la fiche du constructeur ou une mesure :
+
+| Gabarit | Ce qu'il contient |
+|---|---|
+| `hunter_2` | AgileX Hunter 2.0 (le Patrol) : manuel (0,98 × 0,745 m, garde au sol 0,105 m) et rayon de braquage mesuré. `height_m` est dans l'entrée du robot, avec son mât |
+| `scout_2` | AgileX Scout 2.0 : fiche du constructeur, à vérifier sur votre modèle |
+| `unitree_a2` | Unitree A2 : fiche du constructeur (0,82 × 0,44 × 0,57 m, marche de 30 cm, 45°), ramenée à des valeurs d'exploitation |
+
+Un robot sans `max_step_m` ni `height_m` garde la bande unique d'avant (0,2 à 1,3 m) : les
+scènes de simulation ne changent pas.
 
 ## Interface
 
@@ -281,9 +307,15 @@ Ce qui a été vu sur le vrai robot :
 - Vu sur ces données réelles, non corrigé :
   - un sol brillant renvoie des points sous le sol (le reflet des murs) ; ils ne sont
     plus classés sol, mais restent dans la carte ;
-  - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demande une
-    allée de 1,4 m : le robot (0,75 m de large) refuse des passages où il tiendrait, par
-    exemple entre un autre robot garé et le garde-corps vitré du hall ;
+  - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demandait une
+    allée de 1,4 m : le robot (0,75 m de large) refusait des passages où il tiendrait, par
+    exemple entre un autre robot garé et le garde-corps vitré du hall. Depuis le 3 déc. 2026,
+    0,10 m de sécurité (gabarit `hunter_2`) : sur la carte réelle de ce jour-là, 43 % de
+    terrain libre en plus (28 → 40 m²). Le couloir surveillé devant lui suit sa largeur
+    (0,47 m de chaque côté au lieu de 0,55). Le même jour, plus tard : quatre cercles de
+    0,40 m et 0,05 m de sécurité sur le Patrol (obstacles tenus à 0,45 m, couloir de 0,42 m
+    de chaque côté), pour une allée de 1,0 m entre obstacles au lieu de 1,25 m ; les roues
+    avant braquées à fond n'ont alors plus de marge (`exploration/README.md`) ;
   - les retours à moins de 1 m du lidar sont ignorés (`min_range_m`, le corps du robot) :
     rien n'est vu à moins de 0,25 m devant le pare-chocs, de 0,8 m derrière, de 0,6 m sur
     les côtés ; et un objet plus bas que 0,74 m − 0,27 × sa distance au lidar passe sous

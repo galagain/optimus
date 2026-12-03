@@ -8,6 +8,9 @@
     {
       "id": "patrol",
       "name": "Patrol · VLP-16",
+      "body": "hunter_2",
+      "height_m": 1.3,
+      "safety_m": 0.05,
       "color": "#65e5c4",
       "topic": "velodyne_points",
       "frame": "odom",
@@ -29,15 +32,10 @@
         "image_delay_s": 0.0
       },
       "explore": true,
-      "steering": "ackermann",
-      "turn_radius_m": 1.6,
-      "full_lock_radius_m": 1.35,
-      "axle_to_centre_m": 0.325,
-      "body_circles_m": [0.0, 0.325, 0.65],
-      "reverse_speed_mps": 0.25,
       "dynamic_ratio": 0.25,
       "cache_radius_m": 30,
       "voxel_m": 0.05,
+      "elevation_cell_m": 0.125,
       "prediction_voxel_m": 0.2,
       "history_seconds": 10,
       "history_max_scans": 120,
@@ -46,10 +44,8 @@
   ],
   "exploration": {
     "speed_mps": 0.4,
+    "giveway_min_height_m": 0.9,
     "radius_m": 30,
-    "robot_radius_m": 0.65,
-    "body_radius_m": 0.45,
-    "safety_m": 0.25,
     "blind_radius_m": 3.0
   }
 }

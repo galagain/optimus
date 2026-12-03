@@ -17,6 +17,7 @@ from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
 from viewer.light import pack_cloud
+from viewer.passages import Passages
 
 
 # What a viewer elsewhere on the network receives, so that a few spectators on
@@ -232,6 +233,7 @@ class RobotWorker:
             counts=[0,0,0,0])
         self.pose = None
         self.trail = []
+        self.passages = Passages()
         self.error = 'En attente du LiDAR'
         self.completed_at = None
         self.scan_stamp = None   # sensor time of the last scan processed
@@ -371,6 +373,7 @@ class RobotWorker:
             with self.state_lock:
                 self.objects = []
                 self.trail = [[round(float(v), 2) for v in turn @ np.asarray(point)+shift] for point in self.trail]
+                self.passages = Passages()  # the grid was accumulated in the old frame
                 if self.pose:
                     self.pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), self.pose)[3]
         self.note(text)
@@ -399,6 +402,7 @@ class RobotWorker:
                 self.metrics['counts'] = [0,0,0,0]
                 self.pose = None
                 self.trail = []
+                self.passages = Passages()
                 self.error = 'Réinitialisation de l’odométrie'
 
     def fail(self, counter, error):
@@ -494,6 +498,7 @@ class RobotWorker:
                 except Exception as error:      # odd image: the map does not depend on it
                     camera.problem = str(error)[:120]
             objects = self.tracker.step(points, labels, stamp, self.cache.ground_at, origin[:2])
+            passage_grid = self.passages
         packed = np.empty((len(points),4),dtype=np.float32)
         packed[:,:3] = points
         packed[:,3] = labels
@@ -506,6 +511,9 @@ class RobotWorker:
             self.scan_bytes = scan_bytes
             self.objects = objects
             self.pose = pose
+            if passage_grid is self.passages:  # no reanchor since this scan was placed
+                floor = ground_under_sensor(origin, self.config)
+                self.passages.enter(pose[0], pose[1], pose[2] if floor is None else floor, now)
             if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
                 self.trail = []      # the robot was moved: a new path starts here
             if not self.trail or math.dist(self.trail[-1], pose[:3]) > 0.25:
@@ -570,6 +578,11 @@ class RobotWorker:
                 light = self.light = (cloud[::step].tobytes(), self.elevation_bytes, self.map_version,
                                       self.map_epoch, now)
         return light[:4]
+
+    def passage_snapshot(self):
+        with self.state_lock:
+            cells = self.passages.snapshot(time.monotonic()) if self.epoch == self.cache_epoch else []
+            return dict(epoch=self.epoch, cells=cells)
 
     def status(self, light=False):
         now = time.monotonic()
