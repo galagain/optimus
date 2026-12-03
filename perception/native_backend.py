@@ -1,9 +1,15 @@
 """Typed interface to the local C++ angular kernel and spatial vote cache."""
 import ctypes
+import os
 from pathlib import Path
 import time
 import numpy as np
 
+# Read by libgomp when native.so loads it. By default the OpenMP threads of cache_update
+# spin between two scans: 15.5 s of CPU for 4.1 s of work on 200 scans, the same scans in
+# the same time with 5.3 s once they sleep instead (3 Dec 2026). On a robot's computer the
+# other programs need those cores.
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
 LIB = ctypes.CDLL(str(Path(__file__).with_name('native.so')))
 DOUBLE = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
 INT64 = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
@@ -62,6 +68,21 @@ LIB.local_size.argtypes = [ctypes.c_void_p]
 LIB.local_size.restype = ctypes.c_size_t
 LIB.local_columns.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, FLOAT, ctypes.c_size_t]
 LIB.local_columns.restype = ctypes.c_size_t
+
+
+LIB.grid_edt.argtypes = [UINT8, ctypes.c_int, ctypes.c_int, FLOAT]
+LIB.grid_edt.restype = None
+
+
+def edt(mask):
+    """Euclidean distance (in cells, float32) from each cell to the nearest cell where
+    `mask` is False: scipy.ndimage.distance_transform_edt(mask), several times faster
+    (native.cpp, grid_edt); inf where `mask` has no False cell at all."""
+    mask = np.ascontiguousarray(mask, dtype=np.uint8)
+    height, width = mask.shape
+    output = np.empty(mask.shape, dtype=np.float32)
+    LIB.grid_edt(mask, height, width, output)
+    return output
 
 
 def dijkstra(cost, start):

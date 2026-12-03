@@ -57,7 +57,8 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   cesse est du feuillage ; une cellule dynamique isolée est du bruit.
   La dernière décision est gardée quand la cellule sort de la fenêtre
   (`latch_labels`).
-- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm). Par colonne : la
+- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm ; 12,5 cm pour le Patrol, la
+  même pour tous les robots d'une scène : leurs colonnes sont fusionnées case à case). Par colonne : la
   hauteur du sol, le sommet des objets statiques, et deux **évidences d'obstacle**
   de 0 à 8, pour deux usages (voir [exploration/README.md](../exploration/README.md), § 1).
   - **Ce qui s'y tient maintenant** (`live`). Elle monte quand un scan trouve des
@@ -110,7 +111,16 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   la colonne, et un rayon qui traverse l'endroit les efface. Sans sol connu autour, un
   retour plus bas que le capteur compte dans toutes les tranches : un obstacle pour tous.
   `columns(score)` les rend en masques (bit k : tranche k au moins à `score`) ;
-  `local_columns(n, score)` aussi, pour la vue locale.
+  `local_columns(n, score)` aussi, pour la vue locale. Ce qu'un objet bas demande en plus
+  (un lidar à quelques mètres ne le touche qu'avec une nappe à la fois, le sol à côté est
+  dans la même colonne, et plus près que 2,2 m aucune nappe ne l'atteint) : les tranches
+  se mesurent depuis le sol le plus bas à 0,5 m autour (vu de loin, le dessus de l'objet
+  passe pour du sol et soulève celui de sa colonne) ; `live` ne baisse sur du sol seul
+  qu'après 4 scans sans retour ; ce qui reste y entre après 2 s de retours quel que soit
+  le vote, et ne s'efface plus sur du sol vu à côté, seulement quand un rayon traverse
+  l'endroit à plus de 3 m. Sur un essai simulé (le Patrol fonce à 0,4 m/s vers un chemin
+  de câbles de 0,15 m), l'obstacle apparaît à 2,4 m du pare-chocs et reste entier jusqu'au
+  bout ; avant, il n'apparaissait jamais, puis, avec les seules tranches, à moitié.
 - **Vu à travers** : seules les colonnes qui ont une évidence sont visitées (l'ensemble
   `standing`), et non plus toutes celles d'un carré de 60 m de côté à chaque scan
   (58 000 recherches avec des cases de 25 cm, 231 000 avec des cases de 12,5 cm).

@@ -511,48 +511,75 @@ struct ColumnSum {
     int body = 0, still = 0;           // returns in the single band, those not called dynamic
     double body_z = 0;
     float base = NAN; bool based = false;   // local ground, once looked up
+    float slice_base = NAN;            // the ground the slices are measured from (slice_base)
     int slice[kSlices] = {};           // returns in each height slice
-    int sliced = 0, slice_still = 0;   // their number, those not called dynamic
+    int sliced = 0;                    // their number
     double slice_z = 0;
     Elevation* cell = nullptr;         // the column of the map (pointers to elements of an
                                        // unordered_map survive its rehashing)
 };
+// The ground the slices of a column are measured from: the lowest of `own` and of the
+// ground kSliceBaseM around it. A low object seen from afar is taken for the ground (a
+// LiDAR on a hall floor allows the ground to rise with the range) and lifts the ground of
+// its own column: measured from there, a cable tray of 0.15 m stood 0.06 m high and
+// stopped nobody (3 Dec 2026). Eight lookups, on a ring.
+constexpr double kSliceBaseM = 0.5;
+static float slice_base(const Cache& cache, int64_t key, float own) {
+    int cx = int32_t(key >> 32), cy = int32_t(key & 0xffffffffLL);
+    int reach = std::max(1, int(std::lround(kSliceBaseM/cache.elevation_cell)));
+    float lowest = own;
+    for (int dx = -reach; dx <= reach; dx += reach) for (int dy = -reach; dy <= reach; dy += reach) {
+        if (!dx && !dy) continue;
+        auto found = cache.elevation.find((int64_t(cx+dx) << 32) ^ (int64_t(cy+dy) & 0xffffffffLL));
+        if (found == cache.elevation.end() || found->second.weight < 1 || std::isnan(found->second.ground)) continue;
+        if (std::isnan(lowest) || found->second.ground < lowest) lowest = found->second.ground;
+    }
+    return lowest;
+}
 // A non-ground return of height z in the slices. Without any ground nearby its height
 // above the ground is unknown: below the sensor's own height it counts in every slice, an
 // obstacle for every robot, as it does for the single band.
-static void count_slices(ColumnSum& sum, double z, double sensor_z, bool still) {
+static void count_slices(ColumnSum& sum, double z, double sensor_z) {
     int first = 0, last = kSlices-1;
-    if (std::isnan(sum.base)) {
+    if (std::isnan(sum.slice_base)) {
         if (z >= sensor_z+0.3) return;
     } else {
-        double above = z-sum.base;
+        double above = z-sum.slice_base;
         if (above < kSliceEdges[0] || above >= kSliceEdges[kSlices]) return;
         first = int(std::upper_bound(kSliceEdges, kSliceEdges+kSlices+1, float(above))-kSliceEdges)-1;
         last = first;
     }
     for (int k = first; k <= last; ++k) ++sum.slice[k];
     ++sum.sliced;
-    if (still) ++sum.slice_still;
     sum.slice_z += z;
 }
 static bool has_slices(const Elevation& cell) {
     for (int k = 0; k < kSlices; ++k) if (cell.slice_live[k] > 0 || cell.slice_stay[k] > 0) return true;
     return false;
 }
-// The slices follow the rules of `live` and `obstacle`, slice by slice: up where this scan
-// has returns at their height, all down when it found nothing but ground in the column.
-// A slice enters what stays after a run of sliced returns in the column (any slice) of
-// kStayS (kStayLongS when they are all called dynamic).
+// The slices follow the rules of `live` and `obstacle`, slice by slice, with what a low
+// object needs. A LiDAR a few metres away touches it with one ring at a time, a few
+// returns per column one scan in two, and the ground beside it lies in the same column;
+// closer than 2.2 m (the Patrol) no ring reaches it at all. Under the rules of the single
+// band a cable tray of 0.15 m never reached the threshold, and the map had forgotten it
+// by the time the robot drove onto it (3 Dec 2026). So:
+// - `slice_live`: up where this scan has returns at their height; down when the scan
+//   found nothing but ground in the column and nothing has been found in its slices for
+//   kQuietScans scans;
+// - `slice_stay`: enters after a run of sliced returns in the column (any slice) of
+//   kStayS, whatever the motion detector called them (a low object swept by one ring
+//   after another looks as if it arrived); ground seen in the column does not lower it,
+//   only being seen through farther than kBlindM (update_elevation) or another robot's
+//   look (elevation_clear). Something passing by never stays kStayS in a column.
 static void update_slices(Elevation& cell, const ColumnSum& sum, float now, uint64_t frame) {
     bool stays = false;
     if (sum.sliced) {
         if (std::isnan(cell.slice_since) || now < cell.slice_last || now-cell.slice_last > kRunGapS)
             cell.slice_since = now;
         cell.slice_last = now;
-        float run = now-cell.slice_since;
-        stays = (run >= kStayS && sum.slice_still) || run >= kStayLongS;
+        stays = now-cell.slice_since >= kStayS;
     }
-    bool ground_only = sum.sliced == 0 && sum.n > 0;
+    bool ground_only = sum.sliced == 0 && sum.n > 0 && frame-cell.slice_hit >= kQuietScans;
     for (int k = 0; k < kSlices; ++k) {
         int rise = sum.slice[k] >= 2 ? 3 : sum.slice[k];
         if (rise) {
@@ -561,7 +588,6 @@ static void update_slices(Elevation& cell, const ColumnSum& sum, float now, uint
                 cell.slice_stay[k] = int8_t(std::min(cell.slice_stay[k]+rise, kObstacleMax));
         } else if (ground_only) {
             cell.slice_live[k] = int8_t(std::max(cell.slice_live[k]-1, 0));
-            cell.slice_stay[k] = int8_t(std::max(cell.slice_stay[k]-1, 0));
         }
     }
     if (!sum.sliced) return;
@@ -617,7 +643,9 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
         ColumnSum& sum = *sums[i];
         if (!sum.based) {
             const double* p = points+3*i;
-            sum.base = local_ground(cache, column_key(p[0], p[1], cache.elevation_cell));
+            int64_t key = column_key(p[0], p[1], cache.elevation_cell);
+            sum.base = local_ground(cache, key);
+            sum.slice_base = slice_base(cache, key, sum.base);
             sum.based = true;
         }
         float z = float(points[3*i+2]);
@@ -626,7 +654,7 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
         bool body = std::isnan(sum.base) ? z < origin[2]+0.3
                                          : z-sum.base > kBodyFloor && z-sum.base < cache.clearance;
         if (body) { ++sum.body; sum.body_z += z; if (still) ++sum.still; }
-        count_slices(sum, z, origin[2], still);
+        count_slices(sum, z, origin[2]);
     }
     double size = cache.elevation_cell;
     int cx = int(std::floor(origin[0]/size)), cy = int(std::floor(origin[1]/size));
@@ -691,8 +719,10 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
             cell.stamp = stamp;
             if (near) local.cleared.push_back(key);
         }
+        // Not within kBlindM for the slices: the rays that pass there over something low
+        // land on the ground behind it, which proves nothing (update_slices).
         point[2] = cell.slice_body;
-        if (sliced && !std::isnan(cell.slice_body) && !(sum && sum->sliced)
+        if (sliced && !blind && !std::isnan(cell.slice_body) && !(sum && sum->sliced)
             && clears(frame, point, cell.slice_through, cell.slice_hit, cache.frame, blind)) {
             for (int k = 0; k < kSlices; ++k) {
                 cell.slice_live[k] = int8_t(std::max(0, cell.slice_live[k]-2));
@@ -1012,6 +1042,7 @@ extern "C" size_t local_columns(void* handle, int scans, int score, float* outpu
     struct Seen {
         float low = INFINITY; double sum = 0; int n = 0, looks = 0, score = 0, hits = 0;
         int slice_score[kSlices] = {}, slice_hits[kSlices] = {};
+        size_t slice_last = 0;         // the last of these scans with sliced returns, plus one
     };
     std::unordered_map<int64_t, Seen> seen;
     size_t first = cache.recent.size() > size_t(std::max(scans, 0)) ? cache.recent.size()-size_t(scans) : 0;
@@ -1026,9 +1057,12 @@ extern "C" size_t local_columns(void* handle, int scans, int score, float* outpu
             if (column.body) ++cell.hits;
             bool sliced = false;
             for (int k = 0; k < kSlices; ++k) sliced = sliced || column.slice[k];
+            // As update_slices: ground alone lowers the slices after kQuietScans without returns.
+            bool quiet = cell.slice_last == 0 || index+1-cell.slice_last >= kQuietScans;
+            if (sliced) cell.slice_last = index+1;
             for (int k = 0; k < kSlices; ++k) {
                 int found = column.slice[k];
-                int slice_change = found >= 2 ? 3 : found == 1 ? 1 : (ground && !sliced) ? -1 : 0;
+                int slice_change = found >= 2 ? 3 : found == 1 ? 1 : (ground && !sliced && quiet) ? -1 : 0;
                 cell.slice_score[k] = std::clamp(cell.slice_score[k]+slice_change, 0, kObstacleMax);
                 if (found) ++cell.slice_hits[k];
             }
@@ -1078,6 +1112,68 @@ extern "C" size_t local_size(void* handle) {
     size_t total = 0;
     for (const LocalScan& scan : cache.recent) total += scan.columns.size();
     return total;
+}
+
+// Exact Euclidean distance transform, in cells: for each cell the distance to the nearest
+// cell where `mask` is 0 (0 there), as scipy.ndimage.distance_transform_edt(mask) gives
+// it; inf where there is none. Felzenszwalb and Huttenlocher's separable algorithm: a
+// sweep along each column, then the lower envelope of parabolas along each row. SciPy's
+// computes the nearest cell itself as well: with cells of 0.125 m, five of its transforms
+// were 40 % of a planning cycle (3 Dec 2026).
+extern "C" void grid_edt(const uint8_t* mask, int height, int width, float* output) {
+    const float far = INFINITY;
+    std::vector<float> column(size_t(height)*size_t(width));
+    // Along each column: distance² to the nearest zero of the same column.
+    #pragma omp parallel for num_threads(4) schedule(static)
+    for (int j = 0; j < width; ++j) {
+        float last = far;
+        for (int i = 0; i < height; ++i) {
+            last = mask[size_t(i)*width+j] ? last+1 : 0;
+            column[size_t(i)*width+j] = last;
+        }
+        last = far;
+        for (int i = height-1; i >= 0; --i) {
+            last = mask[size_t(i)*width+j] ? last+1 : 0;
+            float& d = column[size_t(i)*width+j];
+            d = std::min(d, last);
+            d = std::isinf(d) ? far : d*d;
+        }
+    }
+    // Along each row: d(x)² = min over q of (x-q)² + column(q), for the cells q that have a
+    // zero in their column, by the lower envelope of their parabolas.
+    #pragma omp parallel for num_threads(4) schedule(static)
+    for (int i = 0; i < height; ++i) {
+        std::vector<int> v(width);
+        std::vector<float> z(width+1);
+        const float* f = column.data()+size_t(i)*width;
+        float* out = output+size_t(i)*width;
+        int k = -1;
+        for (int q = 0; q < width; ++q) {
+            if (std::isinf(f[q])) continue;
+            float s = -far;
+            while (k >= 0) {
+                int p = v[k];
+                s = ((f[q]+float(q)*q)-(f[p]+float(p)*p))/float(2*(q-p));
+                if (s > z[k]) break;
+                --k;
+            }
+            if (k < 0) s = -far;
+            ++k;
+            v[k] = q;
+            z[k] = s;
+        }
+        if (k < 0) {
+            for (int x = 0; x < width; ++x) out[x] = far;
+            continue;
+        }
+        z[k+1] = far;
+        int at = 0;
+        for (int x = 0; x < width; ++x) {
+            while (z[at+1] < float(x)) ++at;
+            float dx = float(x-v[at]);
+            out[x] = std::sqrt(dx*dx+f[v[at]]);
+        }
+    }
 }
 
 // Shortest paths on a cost grid (8-connected), for the exploration planner.

@@ -69,7 +69,7 @@ from exploration.car_planner import FORWARD, REVERSE, CarMap, body_cost, plan_ro
 from perception import consistency
 from perception.native_backend import (COLUMN_FIELDS, LOCAL_FIELDS, LOCAL_HIT_FIELD,
                                        LOCAL_STANDING_FIELD, SLICE_AGE_FIELD, SLICE_EDGES_M,
-                                       SLICE_LIVE_FIELD, SLICE_STAY_FIELD, dijkstra)
+                                       SLICE_LIVE_FIELD, SLICE_STAY_FIELD, dijkstra, edt)
 
 UNKNOWN, FREE, MARGIN, OBSTACLE, STEEP, FRONTIER = 0, 1, 2, 3, 4, 5
 # Free cells shown apart for a robot with `max_step_m` or `height_m`: something stands
@@ -93,7 +93,7 @@ DEFAULTS = dict(
     local_radius_m=10.0,     # …and this far around it; 0: the shared map alone, as before
     recheck_s=20.0,          # the robots' maps are compared with each other this often
     zone_m=4.0,              # frontiers are cut into zones of about this size
-    zone_min_cells=4,
+    zone_min_m=1.0,          # shorter pieces of frontier are not zones (4 cells of 0.25 m)
     gain_radius_m=3.0,       # unknown area counted around a zone
     gain_weight=0.35,        # metres of travel one m² of unknown area is worth
     separation_m=6.0,        # two robots' zones repel each other within this distance
@@ -400,7 +400,7 @@ def traversal(known, lethal, slope, body, config, cell):
     cells a robot must not touch; it is kept away from them by its radius and its safety
     margin (keep_out_m: car-like robots covered by several circles, their `body_circles_m`,
     car_planner.py, by the radius of one of those circles)."""
-    clearance = ndimage.distance_transform_edt(~lethal)*cell if lethal.any() else np.full(lethal.shape, 1e3)
+    clearance = edt(~lethal)*cell if lethal.any() else np.full(lethal.shape, 1e3)
     passable = known & ~lethal
     keep_out = keep_out_m(body)
     free = passable & (clearance >= keep_out)
@@ -527,7 +527,7 @@ def dilate(mask, radius_cells):
     """`mask` grown by a disc of `radius_cells`. A distance transform costs the same
     whatever the radius; binary_dilation with a disc grows with its area, and with cells
     of 0.125 m every radius is twice as many cells."""
-    return ndimage.distance_transform_edt(~mask) <= radius_cells
+    return edt(~mask) <= radius_cells
 
 
 def close(mask, radius_cells):
@@ -536,7 +536,7 @@ def close(mask, radius_cells):
     grown = dilate(mask, radius_cells)
     if grown.all():
         return grown
-    return ndimage.distance_transform_edt(grown) > radius_cells
+    return edt(grown) > radius_cells
 
 
 def fuse_columns(columns, grid, config):
@@ -602,7 +602,7 @@ def unknown_worth(grid, robots, known, memory, given_up, config):
             i, j = grid.index(x, y)
             if grid.inside(i, j):
                 visited[i, j] = True
-    inspected = (ndimage.distance_transform_edt(~visited)*cell <= config['inspect_radius_m']
+    inspected = (edt(~visited)*cell <= config['inspect_radius_m']
                  if visited.any() else visited)
     for x, y in given_up:
         grid.stamp(inspected, x, y, config['inspect_radius_m']+0.5)
@@ -757,9 +757,13 @@ def zones(grid, config):
     window = 2*int(round(config['gain_radius_m']/cell))+1
     gain = ndimage.uniform_filter(grid.unknown.astype(np.float32), size=window, mode='constant')*window*window*cell*cell
     result = []
-    for zone in range(inverse.max()+1):
-        members = np.flatnonzero(inverse == zone)
-        if len(members) < config['zone_min_cells']:
+    # The cells of each zone, zone after zone: one sort, instead of a pass over every
+    # frontier cell for each zone.
+    order = np.argsort(inverse, kind='stable')
+    groups = np.split(order, np.flatnonzero(np.diff(inverse[order]))+1)
+    least = max(1, int(round(config['zone_min_m']/cell)))
+    for members in groups:
+        if len(members) < least:
             continue
         zi, zj = ii[members], jj[members]
         ci, cj = zi.mean(), zj.mean()
@@ -997,6 +1001,7 @@ class Explorer:
         self.wake = threading.Event()   # an order by hand does not wait for the next planning cycle
         self.map_bytes, self.map_version = b'', 0
         self.body_maps = {}        # body_key -> map rows of that body (publish)
+        self.plan_ms = None        # how long the last planning cycle took
         self.summary = dict(available=bool(self.tasks), active=False, explored_m2=0, zones=[], robots={},
                             cell=0.25, map_version=0)
         self.grid = None           # the shared map of the last plan
@@ -1190,6 +1195,7 @@ class Explorer:
             self.wake.clear()
             try:
                 self.plan()
+                self.plan_ms = round((time.monotonic()-started)*1000)
             except Exception as error:   # a planning error must never leave a robot driving
                 print(f'exploration : {error!r}', flush=True)
                 for task in self.tasks.values():
@@ -1624,6 +1630,7 @@ class Explorer:
             summary = dict(self.summary)
         summary['robots'] = {task.id: task.public() for task in self.tasks.values()}
         summary['active'] = self.active
+        summary['plan_ms'] = self.plan_ms
         # Something of ours may be moving: the fleet explores, or a robot is on its way to a point.
         orders = [task.manual for task in self.tasks.values()]
         summary['driving'] = (self.active or any(order and not order['held'] for order in orders)

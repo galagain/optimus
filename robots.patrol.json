@@ -34,6 +34,7 @@
       "dynamic_ratio": 0.25,
       "cache_radius_m": 30,
       "voxel_m": 0.05,
+      "elevation_cell_m": 0.125,
       "prediction_voxel_m": 0.2,
       "history_seconds": 10,
       "history_max_scans": 120,

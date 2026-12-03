@@ -275,6 +275,19 @@ class SliceEvidenceTests(unittest.TestCase):
         hit = (local[:, 0] == math.floor(5.1 / CELL)) & (local[:, 1] == math.floor(0.1 / CELL))
         self.assertEqual(int(local[hit][0][LOCAL_STANDING_FIELD]), 1 << CABLE_SLICE)
 
+    def test_a_low_object_stays_once_no_ring_reaches_it(self):
+        """A cable tray seen for 3 s, then only the ground beside it in its column (the
+        robot came too close for any ring to reach it): it stays on the map."""
+        cable = self.block(5.1, 0.1, 0.12, 0.18)
+        beside = np.array([[5.2, 0.2, 0.0], [5.05, 0.05, 0.0]])
+        for index in range(30):
+            self.feed(cable, index * 0.1)
+        for index in range(30, 60):
+            self.feed(beside, index * 0.1)
+        cable_column = self.column(5.1, 0.1)
+        self.assertEqual(int(cable_column[SLICE_STAY_FIELD]), 1 << CABLE_SLICE)
+        self.assertEqual(int(cable_column[SLICE_LIVE_FIELD]), 0)
+
     def test_slices_fade_once_only_ground_is_seen(self):
         table = self.block(4.1, 0.1, 0.72, 0.80)
         for index in range(4):
