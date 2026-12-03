@@ -13,8 +13,8 @@ import numpy as np
 
 from exploration import explore
 from exploration.explore import (FRONTIER, NARROW_COST, body_key, command_clear, footprint,
-                                 keep_out_m, local_view, pass_out_m, pivot_clear, robot_body,
-                                 trail_radius_m)
+                                 keep_out_m, local_view, own_place_m, pass_out_m, pivot_clear,
+                                 robot_body, trail_radius_m)
 from perception.native_backend import COLUMN_FIELDS, SLICE_AGE_FIELD, SLICE_EDGES_M, SLICE_STAY_FIELD, dijkstra
 
 CELL = 0.125
@@ -62,19 +62,34 @@ def body(**keys):
     return robot_body(dict(SCOUT, **keys), dict(explore.DEFAULTS))
 
 
-def the_map(rows, body, pose, trail=()):
-    """(shared map, the robot's view of it) as the planner builds them every cycle."""
+def the_map(rows, body, pose, trail=(), memory=None):
+    """(shared map, the robot's view of it) as the planner builds them every cycle;
+    `memory`: what the planner keeps from one map to the next."""
     config = dict(explore.DEFAULTS)
-    robots = [dict(id='scout', pose=pose, trail=list(trail), radius_m=trail_radius_m(body))]
-    grid = explore.build_map([rows], CELL, robots, config, origin=(0.0, 0.0), bodies=[body])
+    robots = [dict(id='scout', pose=pose, trail=list(trail), radius_m=trail_radius_m(body),
+                   place_m=own_place_m(body), approach=pass_out_m(body) is not None)]
+    grid = explore.build_map([rows], CELL, robots, config, origin=(0.0, 0.0), memory=memory, bodies=[body])
     return grid, local_view(grid, None, pose, config, body)
 
 
-def touches(view_solid, grid, x, y, yaw):
-    """True when a cell where something stands and the rectangle of the chassis overlap
-    (two rectangles apart have one of their four side directions between them)."""
-    ii, jj = np.nonzero(view_solid)
-    dx, dy = (jj+grid.x0+.5)*CELL-x, (ii+grid.y0+.5)*CELL-y
+def arriving(rows, body, start, end, memory=None):
+    """(shared map, view, memory) of a robot that came from `start` to `end` (x, y, yaw of
+    `end`), a map every 0.25 m as it drove: what it passed is known to it as seen on
+    approach. No trail: where its chassis went is of no matter here."""
+    memory = {} if memory is None else memory
+    steps = max(1, int(math.hypot(end[0]-start[0], end[1]-start[1])/0.25))
+    for k in range(steps+1):
+        x, y = start[0]+(end[0]-start[0])*k/steps, start[1]+(end[1]-start[1])*k/steps
+        grid, view = the_map(rows, body, (x, y, 0.0, end[2]), memory=memory)
+    return grid, view, memory
+
+
+def touches(rows, x, y, yaw):
+    """True when a cell where something stands (`rows`, as the scene was made) and the
+    rectangle of the chassis overlap (two rectangles apart have one of their four side
+    directions between them)."""
+    there = rows[:, SLICE_STAY_FIELD] != 0
+    dx, dy = (rows[there, 0]+.5)*CELL-x, (rows[there, 1]+.5)*CELL-y
     c, s, half = abs(math.cos(yaw)), abs(math.sin(yaw)), CELL/2
     along, across = dx*math.cos(yaw)+dy*math.sin(yaw), -dx*math.sin(yaw)+dy*math.cos(yaw)
     apart = (np.abs(along) > HALF_LENGTH_M+half*(c+s)) | (np.abs(across) > HALF_WIDTH_M+half*(c+s)) \
@@ -111,10 +126,11 @@ class Robot:
         self.poses.append((self.x, self.y, self.yaw))
 
 
-def drive_to(robot, rows, goal, seconds=120.0):
+def drive_to(robot, rows, goal, seconds=120.0, came_from=None):
     """The robot driven to `goal` (x, y) by Explorer.drive, the map and its way planned
     again every second from where it stands, as Explorer.plan does. Returns (arrived,
-    explorer, last shared map)."""
+    explorer, last shared map). came_from: (x, y) it drove from to where it stands (see
+    arriving); without it, it starts there, and its map is cleared around it."""
     config = dict(explore.DEFAULTS, speed_mps=0.3, turn_rps=0.5)
     explorer = explore.Explorer.__new__(explore.Explorer)
     explorer.config, explorer.active, explorer.grid, explorer.blocked = config, True, None, []
@@ -122,16 +138,19 @@ def drive_to(robot, rows, goal, seconds=120.0):
     task = explore.Task(robot, config)
     explorer.tasks = {'scout': task}
     explorer.lock, explorer.wake = threading.Lock(), threading.Event()
-    trail, grid = [], None
+    trail, grid, memory = [], None, {}
+    if came_from:
+        arriving(rows, task.body, came_from, (robot.x, robot.y, robot.yaw), memory)
     for tick in range(int(seconds/DT)):
         if tick % 10 == 0:
             trail.append([robot.x, robot.y, 0.0])
             now = time.monotonic()
             explorer.blocked = [b for b in explorer.blocked if b[3] > now]
             config_now = dict(config)
-            robots = [dict(id='scout', pose=robot.pose, trail=trail, radius_m=trail_radius_m(task.body))]
+            robots = [dict(id='scout', pose=robot.pose, trail=trail, radius_m=trail_radius_m(task.body),
+                           place_m=own_place_m(task.body), approach=pass_out_m(task.body) is not None)]
             grid = explore.build_map([rows], CELL, robots, config_now, origin=(0.0, 0.0),
-                                     blocked=[b[:3] for b in explorer.blocked], bodies=[task.body])
+                                     blocked=[b[:3] for b in explorer.blocked], memory=memory, bodies=[task.body])
             view = local_view(grid, None, robot.pose, config_now, task.body)
             start = explore.nearest_free(view.cost, grid.index(robot.x, robot.y), int(1.5/CELL))
             dist, parent = dijkstra(view.cost, start)
@@ -263,7 +282,8 @@ class FootprintTests(unittest.TestCase):
     def setUp(self):
         self.scout = body()
         self.size = footprint(self.scout)
-        self.grid, self.view = the_map(columns(5.0, 3.0, two_rooms), self.scout, (-2.5, -1.5, 0.0, 0.0))
+        self.rows = columns(5.0, 3.0, two_rooms)
+        self.grid, self.view = the_map(self.rows, self.scout, (-2.5, -1.5, 0.0, 0.0))
 
     def test_straight_through_the_door_is_clear(self):
         self.assertTrue(command_clear(self.view, (-0.6, 0.0, 0.0), 0.3, 0.0, self.size))
@@ -286,17 +306,55 @@ class FootprintTests(unittest.TestCase):
         """Standing against a post (a map that shifted, something that arrived): it may
         still drive away from it, not farther into it."""
         against = (-0.5, DOOR_HALF_M+0.1, 0.0)
-        self.assertTrue(touches(self.view.solid, self.grid, *against))
+        self.assertTrue(touches(self.rows, *against))
         self.assertTrue(command_clear(self.view, against, -0.2, 0.0, self.size))
         self.assertFalse(command_clear(self.view, against, 0.3, 0.0, self.size))
 
-    def test_the_robot_s_own_place_is_cleared_on_the_plan_but_not_for_its_rectangle(self):
-        """In the door, the posts are within the disc the plan clears around the robot;
-        the map its rectangle is checked against still has them."""
-        grid, view = the_map(columns(5.0, 3.0, two_rooms), self.scout, (0.0, 0.0, 0.0, 0.0))
-        post = grid.index(0.0, DOOR_HALF_M+CELL/2)
-        self.assertFalse(view.lethal[post])
-        self.assertTrue(view.solid[post])
+    def test_in_the_door_the_posts_stay_on_the_map_of_a_robot_that_came_to_it(self):
+        """The map is cleared 0.95 m around a robot at every plan (its own body, who
+        stood by it). In a door that wiped the posts. A robot with narrow ways keeps
+        there what stayed when it arrived."""
+        self.assertAlmostEqual(own_place_m(self.scout), 0.95)
+        post = (0.0, DOOR_HALF_M+CELL/2)
+        grid, view, _ = arriving(self.rows, self.scout, (-2.0, 0.0), (0.0, 0.0, 0.0))
+        self.assertTrue(view.lethal[grid.index(*post)])
+        self.assertFalse(pivot_clear(view, (0.0, 0.0, 0.0), math.pi/2, self.size))
+        grid, view, _ = arriving(self.rows, body(pass_radius_m=None), (-2.0, 0.0), (0.0, 0.0, 0.0))
+        self.assertFalse(view.lethal[grid.index(*post)])
+
+    def test_where_it_starts_nothing_was_seen_on_approach(self):
+        grid, view = the_map(self.rows, self.scout, (0.0, 0.0, 0.0, 0.0), memory={})
+        self.assertFalse(view.lethal[grid.index(0.0, DOOR_HALF_M+CELL/2)])
+
+    def test_who_comes_to_stand_by_a_parked_robot_is_not_kept(self):
+        """Something that stays 0.6 m from the robot, on a map made after it stopped
+        there: its LiDAR cannot see it leave. On 3 Dec 2026 a Scout parked among people
+        had such marks all around it, 0.4 to 0.9 m from its middle."""
+        def nobody(x, y):
+            return np.zeros(len(x), dtype=bool)
+
+        def somebody(x, y):
+            return (np.abs(x-0.6) < 0.1) & (np.abs(y) < 0.1)
+        memory = {}
+        the_map(columns(4.0, 3.0, nobody), self.scout, (0.0, 0.0, 0.0, 0.0), memory=memory)
+        grid, view = the_map(columns(4.0, 3.0, somebody), self.scout, (0.0, 0.0, 0.0, 0.0), memory=memory)
+        self.assertFalse(view.lethal[grid.index(0.6, 0.0)])
+        self.assertTrue(pivot_clear(view, (0.0, 0.0, 0.0), math.pi, self.size))
+        # The robot moves 2 m off and comes back: now it has seen it from afar.
+        grid, view, _ = arriving(columns(4.0, 3.0, somebody), self.scout, (-2.0, 0.0), (0.0, 0.0, 0.0), memory)
+        self.assertTrue(view.lethal[grid.index(0.6, 0.0)])
+
+    def test_where_its_chassis_went_nothing_is_kept(self):
+        """Seen on approach, then driven over: it was not there (someone who stepped aside)."""
+        def somebody(x, y):
+            return (np.abs(x) < 0.1) & (np.abs(y) < 0.1)
+        rows = columns(4.0, 3.0, somebody)
+        memory = arriving(rows, self.scout, (-2.5, 0.0), (-0.75, 0.0, 0.0))[2]
+        grid, view = the_map(rows, self.scout, (-0.75, 0.0, 0.0, 0.0), memory=memory)
+        self.assertTrue(view.lethal[grid.index(0.0, 0.0)])
+        trail = [[x, 0.0, 0.0] for x in (-0.75, -0.5, -0.25, 0.0)]
+        grid, view = the_map(rows, self.scout, (0.0, 0.0, 0.0, 0.0), trail=trail, memory=memory)
+        self.assertFalse(view.lethal[grid.index(0.0, 0.0)])
 
 
 class DriveTests(unittest.TestCase):
@@ -305,9 +363,8 @@ class DriveTests(unittest.TestCase):
         rows = columns(5.0, 3.0, two_rooms)
         arrived, explorer, grid = drive_to(robot, rows, (2.5, 1.0))
         self.assertTrue(arrived, (robot.x, robot.y))
-        solid = grid.views[body_key(explorer.tasks['scout'].body)].solid
         for x, y, yaw in robot.poses:
-            self.assertFalse(touches(solid, grid, x, y, yaw), (x, y, yaw))
+            self.assertFalse(touches(rows, x, y, yaw), (x, y, yaw))
         crossed = [(x, y, yaw) for x, y, yaw in robot.poses if abs(x) < 0.3]
         self.assertTrue(crossed)
         for x, y, yaw in crossed:
@@ -334,11 +391,10 @@ class DriveTests(unittest.TestCase):
         backwards until it has room, then turns; its chassis never touches the sides."""
         robot = Robot(2.0, 0.0, 0.0)
         rows = columns(6.0, 3.0, dead_end)
-        arrived, explorer, grid = drive_to(robot, rows, (-3.0, 0.0))
+        arrived, explorer, grid = drive_to(robot, rows, (-3.0, 0.0), came_from=(-1.5, 0.0))
         self.assertTrue(arrived, (robot.x, robot.y))
-        solid = grid.views[body_key(explorer.tasks['scout'].body)].solid
         for x, y, yaw in robot.poses:
-            self.assertFalse(touches(solid, grid, x, y, yaw), (x, y, yaw))
+            self.assertFalse(touches(rows, x, y, yaw), (x, y, yaw))
         inside = [(pose, sent) for pose, sent in zip(robot.poses, robot.sent) if pose[0] > 0.8]
         self.assertTrue(any(linear < 0 for _, (linear, _) in inside))
         for (x, y, yaw), _ in inside:
@@ -368,6 +424,58 @@ class DriveTests(unittest.TestCase):
         self.assertLess(robot.x, -0.5)
         self.assertTrue(explorer.blocked)
         self.assertEqual(task.public()['status'], 'blocked')
+
+    def test_beside_a_wall_it_steers_away_without_swinging_a_corner_into_it(self):
+        """Come along a wall, 0.56 m from its middle, then sent behind it on the other
+        side: a turn on the spot would bring a corner onto the wall. It leaves the wall
+        steering as little as it must, and never touches it."""
+        def wall(x, y):
+            return (y < -0.5) & (y > -0.75)
+        rows = columns(6.0, 4.0, wall)
+        robot = Robot(0.0, 0.0, 0.0)
+        view = arriving(rows, body(), (-2.5, 0.0), (0.0, 0.0, 0.0))[1]
+        self.assertFalse(pivot_clear(view, (0.0, 0.0, 0.0), math.pi/2, footprint(body())))
+        arrived, _, _ = drive_to(robot, rows, (-3.0, 2.5), came_from=(-2.5, 0.0))
+        self.assertTrue(arrived, (robot.x, robot.y))
+        for x, y, yaw in robot.poses:
+            self.assertFalse(touches(rows, x, y, yaw), (x, y, yaw))
+
+    def test_with_no_room_at_all_it_waits_and_marks_nothing(self):
+        """At the closed end of an aisle, its way to one side: neither a turn nor a move
+        along its own axis fits. It stands still, "blocked"; no place is marked (its way
+        itself may be free)."""
+        scout, config = body(), dict(explore.DEFAULTS, speed_mps=0.3, turn_rps=0.5)
+        robot = Robot(2.45, 0.0, 0.0)
+        explorer = explore.Explorer.__new__(explore.Explorer)
+        explorer.config, explorer.active, explorer.grid, explorer.blocked = config, True, None, []
+        explorer.workers = {'scout': robot}
+        task = explore.Task(robot, config)
+        explorer.tasks = {'scout': task}
+        explorer.lock, explorer.wake = threading.Lock(), threading.Event()
+        _, task.view, _ = arriving(columns(6.0, 3.0, dead_end), scout, (-1.0, 0.0), (2.45, 0.0, 0.0))
+        self.assertEqual(explorer.narrow_command(task, task.view, footprint(scout), (2.45, 0.0, 0.0),
+                                                 math.pi/2, 3.0, 0.3), (0.0, 0.0, 'cramped'))
+        task.kind = 'goto'
+        task.set_plan('moving', (2.45, 3.0, 0.0), [[2.45, 0.0, 0.0], [2.45, 1.5, 0.0], [2.45, 3.0, 0.0]], 3.0)
+        for _ in range(60):
+            explorer.drive(task, DT)
+            robot.clock += DT
+        self.assertEqual((robot.x, robot.y, robot.yaw), (2.45, 0.0, 0.0))
+        self.assertEqual(task.public()['status'], 'blocked')
+        self.assertFalse(explorer.blocked)
+
+    def test_in_the_open_it_drives_as_a_robot_without_narrow_ways(self):
+        """Nothing within reach of its way: the same orders, one for one, as the same
+        robot without `pass_radius_m`."""
+        def nothing(x, y):
+            return np.zeros(len(x), dtype=bool)
+        sent = []
+        for keys in ({}, dict(pass_radius_m=None)):
+            robot = Robot(-3.0, -2.0, 0.5, **keys)
+            arrived, _, _ = drive_to(robot, columns(6.0, 4.0, nothing), (3.0, 2.0), seconds=60.0)
+            self.assertTrue(arrived)
+            sent.append(robot.sent)
+        self.assertEqual(sent[0], sent[1])
 
 
 if __name__ == '__main__':

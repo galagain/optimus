@@ -76,6 +76,26 @@ colonnes d'élévation de tous les robots recalés.
   25 cm, mesurées de centre à centre : dans une allée droite, une marge de 0,55 m ou de
   0,70 m demande les mêmes trois cases libres de chaque côté du milieu ; entre des
   obstacles isolés, la plus petite ouvre des passages.
+- **Passage étroit** (gabarit avec `pass_radius_m` : le Scout). Un robot plus long que
+  large a besoin de `robot_radius_m + safety_m` pour pivoter (0,65 m pour le Scout : sa
+  demi-diagonale et sa marge), mais de bien moins pour longer une table en ligne droite.
+  Les cases entre `pass_radius_m + safety_m` (0,50 m) et cette distance sont libres mais
+  **étroites** : chères (16 à 24 fois une case dégagée, le plus cher au plus serré), donc
+  prises quand le détour est long ou qu'il n'y a pas d'autre chemin, et jamais choisies
+  comme destination ni comme frontière. Dans la page elles ont la couleur du terrain
+  libre ; la « marge » grise est ce qui reste, à moins de 0,50 m d'un obstacle. Sur
+  l'enregistrement du Scout en mouvement dans le hall (3 déc. 2026, entre des tables et
+  des personnes), le terrain libre passe de 57 à 81 m² et celui que le robot peut
+  atteindre depuis sa dernière position de 6,6 à 17,7 m².
+- **Autour du robot.** La carte est effacée à chaque plan dans un disque autour de
+  chaque robot (`robot_radius_m` + 0,35 m) : ce qui s'y trouve est son propre corps, ou
+  la marque de quelqu'un venu se tenir près de lui, que son LiDAR ne peut plus regarder
+  (celui du Scout ne voit rien à moins de 0,7 m, et le sol qu'à partir de 1 m). Pour un
+  robot à passages étroits, ce disque effacerait aussi les montants de la porte qu'il
+  franchit : il y garde ce qui **restait déjà là quand il s'en est approché**
+  (`seen_on_approach`), pas ce qui y apparaît ensuite. Là où il démarre, rien n'a été vu
+  à l'approche : le disque est vide, comme avant. Ce que son châssis a recouvert en
+  roulant est effacé dans tous les cas.
 - **Frontière** : cellule libre au bord d'une zone inconnue d'au moins 3 m².
 
 Deux règles évitent de tourner en rond :
@@ -158,6 +178,22 @@ s'ouvre, jusqu'à `patience_s`.
 - **Conduite** (`drive`) : poursuite pure. Le robot vise le point du trajet situé à
   `lookahead_m` (1,2 m), pivote sur place si l'écart de cap dépasse 0,9 rad, sinon
   avance à `speed_mps` en corrigeant, jusqu'à `turn_rps` de lacet.
+- **Passages étroits** (gabarit avec `pass_radius_m`). Le trajet franchit un passage
+  étroit sur **une seule ligne droite** : celle qui reste le plus loin de ses bords
+  (`narrow_line`), commencée 1 m avant et finie 1 m après, là où le robot a la place de
+  tourner. Dès qu'un obstacle se trouve à moins de 0,67 m du robot ou de ses 2 prochains
+  mètres de trajet (ce que balaie un coin du châssis quand il pivote), la conduite
+  change (`narrow_command`) : 0,25 m/s au plus, le point visé est pris sur le trajet lui-même
+  à 0,6 m (aucun coin coupé), le robot s'aligne à 0,15 rad avant d'avancer et ne pivote
+  que si son rectangle (0,93 × 0,70 m) en a la place sur la carte. Sinon il avance vers
+  son trajet — ou recule vers lui s'il est derrière : il ressort en marche arrière d'une
+  allée où il ne peut pas se retourner — en braquant autant que son rectangle le permet.
+  Chaque ordre y est vérifié en déplaçant le rectangle sur la carte du plan pendant une
+  seconde (`command_clear`). Aligné et sans place devant : l'endroit est marqué, le trajet
+  refait. Ni pivot ni déplacement possible : il attend, « bloqué », sans rien marquer.
+  **Ailleurs, la conduite est exactement celle d'un robot sans passages étroits** (un
+  test compare les ordres un à un). Vérifié en simulation et sur des enregistrements
+  rejoués, pas encore conduit sur le Scout réel : à surveiller de près la première fois.
 
 Le robot s'arrête de lui-même quand :
 

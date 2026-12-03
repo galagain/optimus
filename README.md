@@ -139,6 +139,7 @@ Par robot, l'essentiel :
 | `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
 | `body` | le gabarit du modèle de robot dans `bodies.json` (`hunter_2`, `scout_2`, `unitree_a2`) : le robot en reçoit toutes les clés, celles écrites dans son entrée passent devant |
 | `robot_radius_m`, `body_radius_m`, `safety_m`, `width_m` | taille du robot pour la carte : cercle autour de lui, cercles d'un robot voiture, distance gardée aux obstacles au-delà, largeur (couloir des contrôles en direct). À défaut, ceux de `exploration` |
+| `pass_radius_m`, `length_m` | robot plus long que large qui tourne sur place : la distance (plus `safety_m`) qu'il garde des obstacles quand il les longe en ligne droite, plus petite que `robot_radius_m`, et sa longueur. Ouvre les passages étroits (`exploration/README.md`). Sans `pass_radius_m`, il reste partout à `robot_radius_m` |
 | `max_step_m`, `height_m`, `max_slope_deg` | ce que le robot franchit (il roule ou marche sur ce qui est plus bas), ce sous quoi il passe (ce qui pend plus haut), la pente qu'il monte. Voir « Gabarits » ci-dessous |
 | `speed_mps` | vitesse de ce robot en exploration (à défaut, celle de `exploration`) |
 | `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
@@ -331,7 +332,10 @@ Ce qui a été vu sur le vrai robot :
 Réglages dans `robots.irl.json` (scène **IRL**). Un Ouster de 32 nappes à 0,41 m du
 sol, l'odométrie rko_lio, le nuage reçu à 2 Hz par le pont Zenoh du robot. Gabarit
 `scout_2` : cercle de 0,6 m (la demi-diagonale du châssis : il tourne sur place), plus
-0,05 m de sécurité ; il lui faut donc 1,3 m entre deux obstacles.
+0,05 m de sécurité : 1,3 m entre deux obstacles pour pivoter. En ligne droite,
+`pass_radius_m` (0,45 m : sa demi-largeur et 10 cm) lui ouvre les passages de 1,0 m,
+franchis lentement et sans pivoter (« Passages étroits », `exploration/README.md`).
+Enlever `pass_radius_m` de `bodies.json` rend l'ancien comportement.
 
 Mesuré le 3 décembre 2026 sur deux enregistrements du robot à l'arrêt dans le hall
 (5 et 10 minutes, 1 827 scans), des personnes autour de lui, rejoués dans la vraie
