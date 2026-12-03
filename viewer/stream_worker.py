@@ -193,7 +193,7 @@ class RobotWorker:
         self.scan_age_max = float(age) if age else None      # null or 0: every scan, however late
         self.state_lock = threading.Lock()
         self.cache_lock = threading.Lock()
-        self.cache = SpatialCache(config)
+        self.cache = self.new_cache()
         self.tracker = Tracker(config)
         # Where the floor is missing (stairs going down): only for a robot that asks, floor_watch.py.
         self.floor_watch = FloorWatch.for_robot(config)
@@ -203,6 +203,7 @@ class RobotWorker:
         # `moves` lists its successive steps, for the scans already on their way.
         self.monitor = Monitor(config) if config.get('consistency', True) else None
         self.frame, self.moves = np.eye(4), []
+        self.home = np.eye(4)    # the frame a reset of the map returns to (`place`)
         self.frame_lock = threading.Lock()
         self.integrated = 0      # scans in the map since it was last rebuilt
         self.notice = None       # (text, wall time) of the last correction, for the viewer
@@ -249,6 +250,10 @@ class RobotWorker:
         self.thread.start()
         self.snapshot_thread.start()
 
+    def new_cache(self):
+        """The map of this robot, empty."""
+        return SpatialCache(self.config)
+
     def receive(self, scan):
         now = time.monotonic()
         with self.state_lock:
@@ -284,7 +289,7 @@ class RobotWorker:
         """Forget everything this robot has mapped, and the frame corrections found
         so far: the map starts again from the next scan."""
         with self.frame_lock:
-            self.frame = np.eye(4)
+            self.frame = self.home.copy()
         self.notice = None
         self.restart()
 
@@ -363,7 +368,7 @@ class RobotWorker:
             rows[:, :2] = centres[:, :2]
             rows[:, 2] += shift[2]
             rows[:, 5] += shift[2]
-            previous, self.cache = self.cache, SpatialCache(self.config)
+            previous, self.cache = self.cache, self.new_cache()
             self.cache.restore(geometry)
             self.cache.import_columns(rows)
             previous.close()
@@ -386,12 +391,20 @@ class RobotWorker:
                     self.pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), self.pose)[3]
         self.note(text)
 
+    def place(self, move, text):
+        """Put this robot's map and frame where somebody measured the robot to be
+        (exploration/explore.py, place_beside): `reanchor`, and a reset of the map comes
+        back to this frame, not to the one of its odometry."""
+        self.reanchor(move, text)
+        with self.frame_lock:
+            self.home = self.frame.copy()
+
     def reset_cache_if_needed(self):
         if self.cache_epoch == self.epoch:
             return
         with self.cache_lock:
             self.cache.close()
-            self.cache = SpatialCache(self.config)
+            self.cache = self.new_cache()
             self.floor_watch = FloorWatch.for_robot(self.config)
             self.tracker.reset()
             if self.monitor:

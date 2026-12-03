@@ -13,6 +13,9 @@ and no camera picture.
 The semantic view (POST /api/semantic) runs a neural network on the processor of this
 machine at each request: it is for those who may command, never for a spectator.
 
+GET /api/shared/<robot id> hands a robot's map to another Optimus, which fuses it with
+other robots' (a robot with `"source": "remote"` there, viewer/shared_map.py).
+
 Four scenes, switched while running (POST /api/scene): "live", the robots of
 robots.json; "irl", the physical robots of robots.irl.json, driven slowly and only
 on request; "demo", the synthetic district of robots.demo.json; "camp", the
@@ -38,6 +41,7 @@ from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
 from viewer.heatmap import CELL_M
+from viewer import shared_map
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
@@ -70,6 +74,10 @@ def connect(configs, pool):
     WORKERS, SOURCES = {}, []
     ros = None
     for config in configs:
+        if config.get('source') == 'remote':
+            # Its map comes ready-made from the Optimus of its own computer (viewer/shared_map.py).
+            WORKERS[config['id']] = shared_map.RemoteWorker(config, pool)
+            continue
         worker = RobotWorker(config, pool)
         WORKERS[config['id']] = worker
         try:
@@ -207,6 +215,24 @@ class Handler(BaseHTTPRequestHandler):
                                    robots={rid: worker.heat_snapshot() for rid, worker in WORKERS.items()}),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
+        elif path.startswith('/api/shared/'):
+            # A robot's map for another Optimus, which fuses it with other robots'
+            # (viewer/shared_map.py): ?since=<newest column time it has>&epoch=<of which map>
+            worker = WORKERS.get(urllib.parse.unquote(path[len('/api/shared/'):]))
+            if worker is None:
+                self.send_error(404)
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                score = int(query.get('score', [shared_map.SCORE])[0])
+                since = float(query['since'][0]) if 'since' in query else None
+                epoch = int(query['epoch'][0]) if 'epoch' in query else None
+            except ValueError:
+                self.send_error(400)
+                return
+            data, header_bytes = shared_map.export(worker, score, since, epoch)
+            headers = {'X-Metadata-Bytes': str(header_bytes)}
+            content_type = 'application/octet-stream'
         elif path == '/api/explore/map':
             # ?robot=<id>: the map as that robot's body can drive it (exploration/explore.py)
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

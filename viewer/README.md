@@ -7,6 +7,7 @@ Trois choses : le serveur HTTP, le traitement de chaque robot, la page web.
 | `server.py` | Sert la page et l'API, choisit la scène (robots en direct ou démo) |
 | `stream_worker.py` | `RobotWorker` : un par robot, du scan reçu à la carte publiée |
 | `light.py` | Nuages compactés pour une machine du réseau |
+| `shared_map.py` | La carte d'un robot donnée à un autre Optimus, et le robot « distant » qui la reçoit (carte commune de plusieurs robots) |
 | `web/index.html`, `web/style.css` | La page et sa mise en forme |
 | `web/app.js` | Caméra, dessin, robots, tâches, poste gardé et contacts, mini-carte, commandes |
 | `web/cloud_renderer.js` | Rendu WebGL des nuages et du relief, couleurs partagées |
@@ -34,6 +35,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
+| `GET /api/shared/<id>` | La carte d'un robot pour un autre Optimus qui la fusionne avec d'autres ([sources/README.md](../sources/README.md), « Carte commune ») : un en-tête JSON (pose, trace, sol absent, `latest`, `epoch` ; sa longueur dans `X-Metadata-Bytes`) puis les colonnes d'élévation en float32, champ après champ. `?since=<latest reçu>&epoch=<epoch reçu>` : seulement les colonnes regardées depuis |
 | `GET /api/heatmap` | Combien le LiDAR de chaque robot a touché chaque case (sol, murs, objets jusqu'à 2,5 m au-dessus du sol) depuis le début de sa carte, dans le repère de cette carte. Le JSON fournit la scène, la taille de case et, pour chaque robot, son époque, le champ théorique de son LiDAR sur le sol `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`) et `heat` (`null` avant le premier scan) : une image `width` × `height` dont la case (`i0`+a, `j0`+b) est l'octet b·`width`+a de `levels` (0 jamais touchée, sinon 1 à 255, logarithme du nombre de retours) et de `heights` (hauteur du retour le plus bas, en pas de `z_step_m` au-dessus de `z0`), tous deux en base64 |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |

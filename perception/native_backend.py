@@ -28,6 +28,23 @@ COLUMN_FIELDS = 12
 LOCAL_STANDING_FIELD, LOCAL_HIT_FIELD = 6, 7
 LOCAL_FIELDS = 8
 SCORE = 3                # default evidence (0..8) from which a slice counts (obstacle_score)
+# The time of the last look at a column is kept in a float32 (native.cpp, Elevation.stamp),
+# and it ranks the robots' opinions on that column (exploration/explore.py, fuse_columns).
+# The date of a real robot's scan, in seconds, only has steps of 128 s there: two robots
+# that look at the same place within two minutes could not be told apart. Dates are
+# therefore counted from the start of this program; a simulated clock, which starts near
+# zero, stays as it is.
+CLOCK_ZERO_S = float(int(time.time()))
+DATES_FROM_S = 1e9       # a stamp beyond this is a date (after 9 Sep 2001), not a simulated time
+
+
+def column_time(seconds):
+    """The time of a scan (seconds) on the clock of the map's columns."""
+    if seconds >= DATES_FROM_S:
+        return seconds-CLOCK_ZERO_S
+    return seconds
+
+
 LIB.angular_votes.argtypes = [DOUBLE, INT64, ctypes.c_int, INT64, ctypes.c_int,
                               ctypes.c_double, UINT8]
 LIB.angular_votes.restype = None
@@ -181,6 +198,7 @@ class SpatialCache:
         self.scans += 1
         if stamp is None:  # untimed callers: a nominal 10 Hz sensor
             stamp = self.scans*0.1
+        stamp = column_time(float(stamp))
         LIB.cache_update(self.handle, np.ascontiguousarray(points, dtype=np.float64),
             np.ascontiguousarray(sensor, dtype=np.float64),
             np.ascontiguousarray(ground, dtype=np.uint8), len(points),

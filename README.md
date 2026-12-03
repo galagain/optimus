@@ -36,6 +36,7 @@ python3 tools/install_dependencies.py    # une fois : SciPy et Zenoh dans vendor
 ./run_local.sh robots.camp.json          # démo 2, le bivouac en forêt
 ./run_local.sh robots.demo.car.json      # démo 1 avec des robots voiture (Hybrid A*, marche arrière)
 ./run_local.sh robots.irl.json           # les robots physiques : http://localhost:8092
+./run_local.sh robots.fusion.json        # carte commune du Patrol et du Scout : http://localhost:8093
 ./run_local.sh                           # les robots de robots.json : http://localhost:8090
 PORT=8091 ./run_local.sh                 # idem sur un autre port
 ./start.sh                               # dans le conteneur ROS 2, pour les robots reçus par ROS
@@ -71,7 +72,7 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [docs/](docs/) | Rapport de stage et documents historiques | [docs/README.md](docs/README.md) |
 
 À la racine : `robots.json` (les robots en direct), `robots.irl.json` (les robots
-physiques), `robots.demo.json` (démo 1, le quartier), `robots.demo.car.json` (la démo 1
+physiques), `robots.fusion.json` (la carte commune du Patrol et du Scout), `robots.demo.json` (démo 1, le quartier), `robots.demo.car.json` (la démo 1
 avec des robots voiture), `robots.camp.json` (démo 2, le bivouac), `robots.patrol.json`
 (le Patrol), `bodies.json` (les gabarits des modèles de robots, ci-dessous), `run_local.sh`
 et `start.sh` (lancement), `project.py` (chemins du projet et dépendances de `vendor/`).
@@ -122,11 +123,12 @@ Par robot, l'essentiel :
 | Clé | Rôle |
 |---|---|
 | `id`, `name`, `color` | identifiant, nom affiché, couleur |
-| `source` | `ros` (défaut), `zenoh` ou `demo` — voir [sources/README.md](sources/README.md) |
+| `source` | `ros` (défaut), `zenoh`, `demo` ou `remote` (un robot dont la carte est construite par un autre Optimus) — voir [sources/README.md](sources/README.md) |
 | `endpoint`, `key_prefix` | routeur Zenoh et espace de noms du robot |
 | `topic`, `odom_topic`, `tf_topic`, `tf_static_topic` | topics du nuage, de l'odométrie, des transformations |
 | `frame`, `base_frame` | repère de la carte et repère du robot |
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
+| `beside` | où le robot se tient, au lancement, à côté d'un autre : `{"robot": id, "offset": [m devant lui, m à sa gauche, cap en ° par rapport au sien]}`, de milieu à milieu, au mètre ruban. Sa carte est posée une fois dans le repère de cet autre robot ; la comparaison des cartes reprend ensuite ce que le ruban a laissé (jusqu'à 3 m et 12°). Voir [sources/README.md](sources/README.md), « Carte commune » |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
 | `base_to_centre_m` | distance du repère du robot au milieu du robot, vers l'avant (0,325 : le `base_link` du Patrol est au sol sous l'essieu arrière ; la carte et l'exploration placent un robot par son milieu) |
 | `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (0,7 pour le Patrol : en 80 tours mesurés en roulant, son lidar ne donne aucun retour à moins de 0,78 m et ne voit rien du robot lui-même ; la limite de 1,0 m d'avant, reprise de son odométrie, écartait 930 retours par tour entre 0,9 et 1,0 m, tous d'objets réels) |

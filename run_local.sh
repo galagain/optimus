@@ -14,5 +14,6 @@ if [[ ! -f $native.so || $native.cpp -nt $native.so ]]; then
     g++ -std=c++17 -O3 -fPIC -shared -pthread -fopenmp $native.cpp -o $native.so.new
     mv $native.so.new $native.so
 fi
-[[ -d vendor/zenoh && -d vendor/scipy ]] || python3 tools/install_dependencies.py
+# Nothing is fetched once the wheels of this machine are in vendor/.
+python3 tools/install_dependencies.py
 exec env PYTHONDONTWRITEBYTECODE=1 python3 -m viewer.server "$@"

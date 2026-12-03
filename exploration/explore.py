@@ -1262,6 +1262,7 @@ class Explorer:
         self.epochs = None    # the robots' map generations: a rebuilt map voids the memory
         self.checked_at = 0.0
         self.offsets = {}     # robot id -> offset seen at the last comparison, awaiting confirmation
+        self.placed = set()   # robots already put where their entry says they stand (`beside`)
         self.report = []      # last comparison of the maps, for the viewer
         self.generation = 0   # bumped by a reset: a plan computed before it is not published
         self.autostart = bool(self.config.get('autostart'))   # the demo sets off by itself
@@ -1512,6 +1513,8 @@ class Explorer:
         if epochs != self.epochs:
             # A map was rebuilt from scratch: what was remembered about it is void.
             self.epochs, self.memory, self.given_up, self.offsets = epochs, {}, [], {}
+        if self.place_beside(aligned, robots):
+            return                # a map has just been placed: plan on the next cycle
         if now-self.checked_at > config['recheck_s']:
             self.checked_at = now
             if self.recheck(aligned, columns, robots, cell):
@@ -1872,6 +1875,46 @@ class Explorer:
             result[r] = (square, (int(i[square]), int(j[square])), float(travel[square]))
             taken.append((centres[square, 0], centres[square, 1]))
         return result
+
+    def place_beside(self, workers, robots):
+        """Two robots each count from where their own odometry started: nothing says
+        where one is in the frame of the other. A robot whose entry gives where it stands
+        next to another one as this program starts,
+        "beside": {"robot": id, "offset": [metres ahead of it, metres to its left,
+        heading in degrees from its own]} (middle of one robot to middle of the other,
+        with a tape measure), has its map put in the frame of that robot: once, as soon
+        as both poses and the floor under both are known. The comparison of the maps
+        (`recheck`) then takes up what the tape left: up to 3 m and 12 degrees.
+        True when a map was placed."""
+        poses, by_id, placed = {}, {}, False
+        for worker, robot in zip(workers, robots):
+            poses[robot['id']] = robot['pose']
+            by_id[robot['id']] = worker
+        for worker in workers:
+            beside, robot = worker.config.get('beside'), worker.config['id']
+            if not beside or robot in self.placed:
+                continue
+            other, pose, anchor = by_id.get(beside['robot']), poses.get(robot), poses.get(beside['robot'])
+            if other is None or not pose or not anchor:
+                continue
+            floors = []
+            for owner, at in ((other, anchor), (worker, pose)):
+                with owner.cache_lock:
+                    floors.append(float(owner.cache.ground_at([[at[0], at[1]]], 3.0)[0]))
+            if not np.isfinite(floors).all():
+                continue
+            ahead, left, degrees = beside['offset']
+            c, s = math.cos(anchor[3]), math.sin(anchor[3])
+            x, y = anchor[0]+c*ahead-s*left, anchor[1]+s*ahead+c*left
+            turn = anchor[3]+math.radians(degrees)-pose[3]
+            # The same floor under both robots: the heights of the two maps are set on it.
+            move = consistency.about(turn, pose[:2], (x-pose[0], y-pose[1]), floors[0]-floors[1])
+            shift, yaw, lift = consistency.describe(move)
+            worker.place(move, f"carte posée à côté de {other.config['name']} : {shift:.2f} m, "
+                               f"{yaw:+.1f}°, {lift:+.2f} m en hauteur")
+            self.placed.add(robot)
+            self.memory, placed = {}, True
+        return placed
 
     def recheck(self, workers, columns, robots, cell):
         """Compare each robot's map with the oldest one; move a map whose offset is
