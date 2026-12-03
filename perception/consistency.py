@@ -55,7 +55,10 @@ def describe(move):
 def cells_of(columns):
     """Obstacle cells and known cells (integer x, y) of an elevation column table."""
     index = columns[:, :2].astype(np.int32)
-    obstacle = columns[:, 4] >= OBSTACLE_SCORE
+    # What stands there, whether the map has decided that it stays (column 4) or not yet
+    # (column 7): a scan is compared with everything the robot has seen around it.
+    score = columns[:, 4] if columns.shape[1] < 8 else np.maximum(columns[:, 4], columns[:, 7])
+    obstacle = score >= OBSTACLE_SCORE
     known = obstacle | (columns[:, 3] >= KNOWN_WEIGHT)
     return index[obstacle], index[known]
 

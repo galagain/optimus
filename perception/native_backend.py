@@ -46,6 +46,10 @@ LIB.elevation_clear.argtypes = [ctypes.c_void_p, np.ctypeslib.ndpointer(dtype=np
 LIB.elevation_clear.restype = None
 LIB.elevation_ground.argtypes = [ctypes.c_void_p, DOUBLE, ctypes.c_int, ctypes.c_double, FLOAT]
 LIB.elevation_ground.restype = None
+LIB.local_size.argtypes = [ctypes.c_void_p]
+LIB.local_size.restype = ctypes.c_size_t
+LIB.local_columns.argtypes = [ctypes.c_void_p, ctypes.c_int, FLOAT, ctypes.c_size_t]
+LIB.local_columns.restype = ctypes.c_size_t
 
 
 def dijkstra(cost, start):
@@ -139,7 +143,8 @@ class SpatialCache:
         return [int(value) for value in counts]
 
     def import_columns(self, rows):
-        """Elevation columns (metric x, y, ground, weight, obstacle, top, stamp) from a moved map."""
+        """Elevation columns (metric x, y, ground, weight, evidence of what stays, top,
+        stamp, evidence of what stands there now) from a moved map."""
         self.alive()
         rows = np.ascontiguousarray(rows, dtype=np.float32)
         LIB.elevation_import(self.handle, rows, len(rows))
@@ -175,13 +180,26 @@ class SpatialCache:
             LIB.elevation_ground(self.handle, xy, len(xy), radius, output)
         return output
 
+    def local_columns(self, scans):
+        """N×6 float32, what the last `scans` scans alone say of the columns within
+        16 m of the sensor (native.cpp, local_columns): column x index, y index, ground
+        height (NaN when these scans did not see the ground there), scans that saw it,
+        obstacle evidence (0..8), scans that found something standing there. Nothing of
+        what the map has piled up before these scans is in it."""
+        self.alive()
+        capacity = LIB.local_size(self.handle)
+        output = np.empty((capacity, 6), dtype=np.float32)
+        size = LIB.local_columns(self.handle, int(scans), output, capacity)
+        return output[:size]
+
     def columns(self):
-        """N×7 float32 for the traversability map: column x index, y index, ground
-        height (NaN unknown), ground observations, obstacle evidence (0..8), top,
-        sensor time of the last look at the column."""
+        """N×8 float32 for the traversability map every robot shares: column x index,
+        y index, ground height (NaN unknown), ground observations, evidence (0..8) that
+        something stays in the way, top, sensor time of the last look at the column,
+        evidence (0..8) that something stands there now, whatever it is."""
         self.alive()
         capacity = LIB.elevation_size(self.handle)
-        output = np.empty((capacity, 7), dtype=np.float32)
+        output = np.empty((capacity, 8), dtype=np.float32)
         size = LIB.elevation_columns(self.handle, output, capacity)
         return output[:size]
 

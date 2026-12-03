@@ -381,6 +381,16 @@ function tasks(now) {
   for (const robot of robots) {
     const task = taskOf(robot);
     if (!task || (focus && focus !== robot.id)) continue;
+    if (mission.local_radius_m > 0 && robot.pose) {
+      // Its own view: inside this circle the map is what its last scans see, nothing older.
+      ctx.globalAlpha = .28; ctx.strokeStyle = robot.color; ctx.lineWidth = 1; ctx.setLineDash([2, 5]);
+      ctx.beginPath();
+      for (let k = 0; k <= 48; k++) {
+        const a = k * Math.PI / 24, p = project([robot.pose[0] + mission.local_radius_m * Math.cos(a), robot.pose[1] + mission.local_radius_m * Math.sin(a), robot.pose[2]]);
+        k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
     if (task.manual) {
       // Where it was sent by hand: a diamond, which stays once the robot is there.
       const q = project(task.manual);

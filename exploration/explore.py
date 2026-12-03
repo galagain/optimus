@@ -1,6 +1,24 @@
-"""Exploration: shared traversability map, frontiers, one task per robot, driving.
+"""Exploration: shared traversability map, each robot's own view, frontiers, driving.
 
-Every `period_s` the explorer rebuilds one 2D map from the elevation columns of
+Two maps, for two questions.
+
+*Where to go* is answered by the map all the robots share and keep (`build_map`). It
+only holds what stays: the ground, and what has stood somewhere for a couple of
+seconds without being called dynamic (native.cpp). A car, a pedestrian or another robot
+passing by leaves nothing on it.
+
+*Where a robot can drive now* is answered by that robot's own view (`local_view`):
+within `local_radius_m` of it, what its last `local_scans` scans alone say. Whatever
+stands there counts at once, whatever it is, and is forgotten as soon as those scans no
+longer see it: nothing piles up. Farther away, and where those scans see nothing (under
+the robot, behind a wall), the view is the shared map.
+
+Before 3 Dec 2026 there was one map for both. Every return of everything that had ever
+passed was written on it and was only erased when a robot happened to look at the same
+place again; after a few minutes of demo the roads were lined with obstacles and slopes
+that did not exist, and the robots had nowhere left to go.
+
+Every `period_s` the explorer rebuilds the shared map from the elevation columns of
 all the aligned robots (native.cpp), in the common frame:
 
 - a cell is *explored* once its ground has been observed (or a robot drove over
@@ -62,6 +80,8 @@ DEFAULTS = dict(
     blind_radius_m=2.6,      # the LiDAR does not see the ground this close to the robot
     pocket_min_m2=3.0,       # smaller unknown pockets are not worth a visit
     inspect_radius_m=3.0,    # what is still unknown this close to where a robot has been cannot be seen
+    local_scans=15,          # a robot's own surroundings are judged on its last scans only: this many…
+    local_radius_m=10.0,     # …and this far around it; 0: the shared map alone, as before
     recheck_s=20.0,          # the robots' maps are compared with each other this often
     zone_m=4.0,              # frontiers are cut into zones of about this size
     zone_min_cells=4,
@@ -241,13 +261,55 @@ def remember(keys, mask, grid):
     return new if keys is None else np.union1d(keys, new)
 
 
+def slopes(ground, observed, cell, blind_radius_m):
+    """Terrain and its slope from the ground heights known in `observed` cells.
+    Returns (terrain: the heights, interpolated where they are missing and NaN far from
+    any; slope in degrees over a robot length, 0 where too little ground is known around)."""
+    valid = observed.astype(np.float32)
+    values = np.where(observed, ground, 0).astype(np.float32)
+    terrain = np.where(observed, ground, np.nan).astype(np.float32)
+    for size in (5, 2*int(math.ceil(blind_radius_m/cell))+3):
+        support = ndimage.uniform_filter(valid, size=size, mode='constant')
+        mean = ndimage.uniform_filter(values, size=size, mode='constant')/np.maximum(support, 1e-6)
+        fill = np.isnan(terrain) & (support > 1e-4)
+        terrain[fill] = mean[fill]
+        if size == 5:
+            smooth = np.where(support > 1e-4, mean, np.nan)
+    smooth = np.where(np.isnan(smooth), terrain, smooth)
+    smooth = np.where(np.isnan(smooth), 0, smooth)
+    # Slope over a robot length (±2 cells), on the smoothed surface.
+    gx = (np.roll(smooth, -2, axis=1)-np.roll(smooth, 2, axis=1))/(4*cell)
+    gy = (np.roll(smooth, -2, axis=0)-np.roll(smooth, 2, axis=0))/(4*cell)
+    supported = ndimage.uniform_filter(valid, size=5, mode='constant') > 0.3   # enough ground around
+    slope = np.degrees(np.arctan(np.hypot(gx, gy)))
+    slope[~supported] = 0
+    return terrain, slope, supported
+
+
+def traversal(known, lethal, slope, config, cell):
+    """Where a robot can be, and at what cost: (passable, free, cost). `lethal`: cells a
+    robot must not touch; it is kept away from them by its radius and the safety margin."""
+    clearance = ndimage.distance_transform_edt(~lethal)*cell if lethal.any() else np.full(lethal.shape, 1e3)
+    passable = known & ~lethal
+    # `body_radius_m`: car-like robots covered by several circles (their `body_circles_m`,
+    # car_planner.py) are kept away from obstacles by the radius of one of those circles.
+    keep_out = config.get('body_radius_m', config['robot_radius_m'])+config['safety_m']
+    free = passable & (clearance >= keep_out)
+    near = np.clip(1-(clearance-keep_out)/config['margin_m'], 0, 1)
+    cost = (1+8*near**2+2*np.clip(slope/config['max_slope_deg'], 0, 1)**2).astype(np.float32)
+    cost[~free] = 0
+    return passable, free, cost
+
+
 def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=()):
     """Traversability map from the robots' elevation columns.
 
-    columns: list of N×7 arrays (x index, y index, ground, weight, obstacle, top,
-    time of the last look). Where several robots know a column, the obstacle
-    evidence of the one that looked last is kept: what a robot saw a minute ago
-    does not stand against what another sees now.
+    columns: list of arrays from SpatialCache.columns (x index, y index, ground, weight,
+    evidence that something stays there, top, time of the last look, ...). Where several
+    robots know a column, the obstacle evidence of the one that looked last is kept: what
+    a robot saw a minute ago does not stand against what another sees now. This map only
+    holds what stays: what stands somewhere for a moment is each robot's own business
+    (local_view).
     robots: [{'pose': (x, y, z, yaw) or None, 'trail': [[x, y, z], ...]}].
     blocked: extra (x, y, radius) discs to avoid (bumps).
     memory: dict kept by the caller between two maps ('seen', 'inspected'): a cell
@@ -309,38 +371,14 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     known = explored | filled
 
     # Terrain everywhere it is needed: observed, else interpolated from around.
-    valid = observed.astype(np.float32)
-    values = np.where(observed, ground, 0).astype(np.float32)
-    terrain = ground.copy()
-    for size in (5, 2*int(math.ceil(config['blind_radius_m']/cell))+3):
-        support = ndimage.uniform_filter(valid, size=size, mode='constant')
-        mean = ndimage.uniform_filter(values, size=size, mode='constant')/np.maximum(support, 1e-6)
-        fill = np.isnan(terrain) & (support > 1e-4)
-        terrain[fill] = mean[fill]
-        if size == 5:
-            smooth = np.where(support > 1e-4, mean, np.nan)
-    smooth = np.where(np.isnan(smooth), terrain, smooth)
-    smooth = np.where(np.isnan(smooth), 0, smooth)
-    # Slope over a robot length (±2 cells), on the smoothed surface.
-    gx = (np.roll(smooth, -2, axis=1)-np.roll(smooth, 2, axis=1))/(4*cell)
-    gy = (np.roll(smooth, -2, axis=0)-np.roll(smooth, 2, axis=0))/(4*cell)
-    supported = ndimage.uniform_filter(valid, size=5, mode='constant') > 0.3   # enough ground around
-    slope = np.degrees(np.arctan(np.hypot(gx, gy)))
-    slope[~supported] = 0
+    terrain, slope, _ = slopes(ground, observed, cell, config['blind_radius_m'])
     steep = known & ~obstacle & ~driven & (slope > config['max_slope_deg'])
 
-    lethal = obstacle | steep
+    bumps = np.zeros(shape, dtype=bool)
     for x, y, radius in blocked:
-        grid.stamp(lethal, x, y, radius)
-    clearance = ndimage.distance_transform_edt(~lethal)*cell if lethal.any() else np.full(shape, 1e3)
-    passable = known & ~lethal
-    # `body_radius_m`: car-like robots covered by several circles (their `body_circles_m`,
-    # car_planner.py) are kept away from obstacles by the radius of one of those circles.
-    keep_out = config.get('body_radius_m', config['robot_radius_m'])+config['safety_m']
-    free = passable & (clearance >= keep_out)
-    near = np.clip(1-(clearance-keep_out)/config['margin_m'], 0, 1)
-    cost = (1+8*near**2+2*np.clip(slope/config['max_slope_deg'], 0, 1)**2).astype(np.float32)
-    cost[~free] = 0
+        grid.stamp(bumps, x, y, radius)
+    passable, free, cost = traversal(known, obstacle | steep | bumps, slope, config, cell)
+    grid.known, grid.obstacle, grid.steep, grid.driven, grid.bumps = known, obstacle, steep, driven, bumps
 
     # What has been known once stays known: an obstacle whose evidence fades (foliage
     # is seen through one scan out of two) must not turn back into unexplored ground.
@@ -389,6 +427,79 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     grid.explored_m2 = float(seen.sum()*cell*cell)
     grid.zones = zones(grid, config)
     return grid
+
+
+def local_view(grid, rows, pose, config):
+    """The map as one robot drives on it: the shared one, with what the robot's own last
+    scans say laid over it around the robot. Returns a copy of `grid` whose `cost` and
+    `cls` are that robot's.
+
+    rows: N×6 from SpatialCache.local_columns (x index, y index, ground, scans that saw
+    it, evidence, scans that found something standing), in the cells of `grid`.
+    pose: (x, y, ...) of the robot. Within `local_radius_m` of it:
+    - a cell these scans saw (its ground, or something standing on it) is what they say:
+      an obstacle the shared map has kept there and that is no longer seen does not
+      exist for this robot, and what stands there now does, whatever it is, at once;
+    - slopes come from the ground these scans saw, where they saw enough of it;
+    - a cell they did not see (under the robot, behind something) is what the shared
+      map remembers.
+    The shared map still decides what is explored and where the frontiers are."""
+    view = Grid(grid.cell, grid.x0, grid.y0, grid.shape)
+    view.__dict__.update(grid.__dict__)
+    radius = config['local_radius_m']
+    if pose is None or radius <= 0 or rows is None or not len(rows):
+        return view
+    cell = grid.cell
+    keep_out = config.get('body_radius_m', config['robot_radius_m'])+config['safety_m']
+    edge = int(math.ceil((keep_out+config['margin_m'])/cell))+3     # what stands just outside still pushes the robot away
+    reach = int(math.ceil(radius/cell))
+    ci, cj = grid.index(pose[0], pose[1])
+    i0, i1 = max(ci-reach-2*edge, 0), min(ci+reach+2*edge+1, grid.shape[0])
+    j0, j1 = max(cj-reach-2*edge, 0), min(cj+reach+2*edge+1, grid.shape[1])
+    if i0 >= i1 or j0 >= j1:
+        return view
+    window = (slice(i0, i1), slice(j0, j1))
+    shape = (i1-i0, j1-j0)
+    yy, xx = np.ogrid[i0-ci:i1-ci, j0-cj:j1-cj]
+    gap = xx*xx+yy*yy
+    inside = gap <= reach*reach
+
+    i, j = rows[:, 1].astype(np.int64)-grid.y0-i0, rows[:, 0].astype(np.int64)-grid.x0-j0
+    ok = (i >= 0) & (i < shape[0]) & (j >= 0) & (j < shape[1])
+    rows, i, j = rows[ok], i[ok], j[ok]
+    ok = inside[i, j]
+    rows, i, j = rows[ok], i[ok], j[ok]
+    ground = np.full(shape, np.nan, dtype=np.float32)
+    seen = np.zeros(shape, dtype=bool)
+    standing = np.zeros(shape, dtype=bool)
+    with_ground = ~np.isnan(rows[:, 2])
+    ground[i[with_ground], j[with_ground]] = rows[with_ground, 2]
+    seen[i[with_ground], j[with_ground]] = True
+    # One odd scan does not make an obstacle: it takes two that find something there.
+    there = (rows[:, 4] >= config['obstacle_score']) & (rows[:, 5] >= 2)
+    standing[i[there], j[there]] = True
+
+    driven = grid.driven[window]
+    obstacle = np.where(seen | standing, standing, grid.obstacle[window]) & ~driven
+    _, slope, supported = slopes(ground, seen, cell, config['blind_radius_m'])
+    slope = np.where(supported, slope, grid.slope[window])
+    known = grid.known[window] | seen
+    steep = known & ~obstacle & ~driven & (slope > config['max_slope_deg'])
+    passable, free, cost = traversal(known, obstacle | steep | grid.bumps[window], slope, config, cell)
+
+    # Applied a little beyond the radius: the clearances there take the corrected cells into account.
+    patch = gap <= (reach+edge)**2
+    cls = np.zeros(shape, dtype=np.uint8)
+    cls[passable] = MARGIN
+    cls[free] = FREE
+    cls[steep] = STEEP
+    cls[obstacle] = OBSTACLE
+    cls[free & grid.frontier[window]] = FRONTIER
+    view.cost, view.cls = grid.cost.copy(), grid.cls.copy()
+    view.cost[window][patch] = cost[patch]
+    view.cls[window][patch] = cls[patch]
+    view.window = (window, patch)
+    return view
 
 
 def zones(grid, config):
@@ -644,7 +755,8 @@ class Explorer:
         self.map_bytes, self.map_version = b'', 0
         self.summary = dict(available=bool(self.tasks), active=False, explored_m2=0, zones=[], robots={},
                             cell=0.25, map_version=0)
-        self.grid = None
+        self.grid = None           # the shared map of the last plan
+        self.shown = None          # the same with each robot's own view around it, as published
         # Robots commanded over Zenoh keep their last command: a separate process
         # stops them if this one dies.
         targets = {}
@@ -801,7 +913,7 @@ class Explorer:
         with self.lock:
             self.generation += 1
             self.memory, self.given_up, self.blocked, self.offsets, self.report = {}, [], [], {}, []
-            self.origin, self.grid, self.epochs, self.sweep = None, None, None, None
+            self.origin, self.grid, self.shown, self.epochs, self.sweep = None, None, None, None, None
             self.map_bytes = b''
             self.map_version += 1
             self.summary = dict(self.summary, explored_m2=0, zones=[], given_up=[], check=[],
@@ -890,7 +1002,14 @@ class Explorer:
             entry = dict(task=task, dist=None, parent=None, start=None, goal=task.goal[:2] if task.goal else None,
                          order=task.manual)
             if pose:
-                cost = grid.cost
+                # The robot drives on its own view: the shared map, and around the robot
+                # what its last scans alone say (local_view).
+                local = None
+                if config['local_radius_m'] > 0 and task.worker.config.get('aligned'):
+                    with task.worker.cache_lock:
+                        local = task.worker.cache.local_columns(config['local_scans'])
+                view = entry['grid'] = local_view(grid, local, pose, config)
+                cost = view.cost
                 others = [poses[o.id] for o in tasks if o is not task and poses.get(o.id)]
                 if others:
                     cost = cost.copy()
@@ -925,8 +1044,9 @@ class Explorer:
             if entry['dist'] is None:
                 task.set_plan('waiting')
                 continue
+            view = entry.get('grid', grid)
             if order is not None:
-                self.pursue(task, entry, order, grid, pose, now)
+                self.pursue(task, entry, order, view, pose, now)
                 continue
             patrol = r not in chosen and r in rounds
             if r not in chosen and not patrol:
@@ -965,7 +1085,7 @@ class Explorer:
                 task.set_plan('arrived')
                 continue
             if task.car:
-                path = self.car_path(task, grid, entry['cost'], (gx, gy), goal, latest or pose)
+                path = self.car_path(task, view, entry['cost'], (gx, gy), goal, latest or pose)
                 if path is None:
                     # No manoeuvre leads there: give the place up, as a zone that cannot be approached.
                     if patrol:
@@ -983,7 +1103,16 @@ class Explorer:
             if not patrol:
                 zone_owner[zone] = task.id
         if generation == self.generation:
-            self.publish(grid, zone_owner, active)
+            # The page shows what the robots drive on: around each of them, its own view.
+            shown = Grid(grid.cell, grid.x0, grid.y0, grid.shape)
+            shown.__dict__.update(grid.__dict__)
+            shown.cls = grid.cls.copy()
+            for entry in searches:
+                window = getattr(entry.get('grid'), 'window', None)
+                if window:
+                    shown.cls[window[0]][window[1]] = entry['grid'].cls[window[0]][window[1]]
+            self.shown = shown
+            self.publish(shown, zone_owner, active)
 
     # --- Car-like robots: route ---------------------------------------------
     def car_path(self, task, grid, cost, goal, goal_cell, pose):
@@ -1228,6 +1357,7 @@ class Explorer:
             self.map_version += 1
             self.summary = dict(available=bool(self.tasks), active=active,
                 explored_m2=round(grid.explored_m2), zones=zone_list, cell=grid.cell,
+                local_radius_m=self.config['local_radius_m'],
                 map_version=self.map_version, given_up=[[round(x, 2), round(y, 2)] for x, y in given_up],
                 check=list(self.report))
 

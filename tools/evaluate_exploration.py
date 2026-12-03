@@ -15,7 +15,9 @@ terrain is nowhere steep. Printed every 20 s:
   object (the terrain of the demos never exceeds a few degrees);
 - **free ground lost**: the share of the explored cells where a robot really has
   room to pass (clear of every fixed object by its radius and more) that the map
-  does not give as free.
+  does not give as free;
+- **around the robots**: the same three figures on what the robots drive on, their own
+  view within `local_radius_m` of each of them (exploration/explore.py, local_view).
 
 At the end, where the false obstacles are: on the way of what moves, on the trail
 of another robot, on the robot's own trail, elsewhere. With --save, the last map
@@ -53,11 +55,17 @@ def fixed_distance(scene, x, y):
     return best
 
 
-def judge(grid, scene, movers, config):
-    """Masks of the map cells that are wrong, and the counts that go with them."""
+def judge(grid, scene, movers, config, near=None):
+    """Masks of the map cells that are wrong, and the counts that go with them.
+    near: [(x, y, radius)]; when given, only the cells within one of these discs count."""
     cls = grid.cls
     ii, jj = np.indices(cls.shape)
     x, y = (jj+grid.x0+.5)*grid.cell, (ii+grid.y0+.5)*grid.cell
+    if near is not None:
+        close = np.zeros(cls.shape, dtype=bool)
+        for nx, ny, radius in near:
+            close |= np.hypot(x-nx, y-ny) <= radius
+        cls = np.where(close, cls, explore.UNKNOWN)
     fixed = fixed_distance(scene, x, y)
     moving = np.full(cls.shape, np.inf)
     for mx, my, reach in movers:
@@ -116,13 +124,17 @@ def main(seconds, file, save):
             movers = [(x, y, math.hypot(*half)) for x, y, _, half, _, _ in world.bodies(None)]
             verdict = judge(grid, scene, movers, settings)
             c = verdict['counts']
+            # What the robots drive on: their own view, around each of them.
+            around = [(*worker.pose[:2], settings['local_radius_m']) for worker in workers.values() if worker.pose]
+            v = judge(explorer.shown or grid, scene, movers, settings, around)['counts']
             robots = ' · '.join(f"{name.split('-')[-1]} {status['robots'][name]['text'][:26]} (+{driven[name]:.0f} m, "
                                 f"retard {workers[name].status()['detection'].get('latency_ms', 0)/1000:.1f} s)"
                                 for name in workers if name in status['robots'])
             memory = int(subprocess.run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True).stdout or 0)/1024
             print(f"{now-started:5.0f} s · {memory:4.0f} Mo · {status['explored_m2']:5.0f} m² · {len(status['zones'])} zones · "
                   f"faux obstacles {c['false_obstacle']}/{c['obstacle']} · fausses pentes {c['false_steep']}/{c['steep']} · "
-                  f"sol libre perdu {100*c['lost']/max(c['room'], 1):.1f} % · {robots}", flush=True)
+                  f"sol libre perdu {100*c['lost']/max(c['room'], 1):.1f} % · autour des robots {v['false_obstacle']}/{v['obstacle']}, "
+                  f"{v['false_steep']}/{v['steep']}, {100*v['lost']/max(v['room'], 1):.1f} % · {robots}", flush=True)
             driven = {name: 0.0 for name in workers}
     finally:
         explorer.close()

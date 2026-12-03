@@ -58,12 +58,41 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   La dernière décision est gardée quand la cellule sort de la fenêtre
   (`latch_labels`).
 - **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm). Par colonne : la
-  hauteur du sol fusionnée sur les scans, le sommet des objets statiques, et une
-  **évidence d'obstacle** de 0 à 8. Elle monte quand un scan trouve des retours entre
-  0,2 m et `robot_clearance_m` (1,3 m) au-dessus du sol local ; elle baisse quand le
-  scan n'y voit plus que du sol, ou quand un rayon traverse l'endroit et touche plus
-  loin (jusqu'à 30 m ; au-delà de 3 m du capteur, seulement si rien n'y a été touché
-  depuis 4 scans, pour ne pas faire clignoter les feuillages).
+  hauteur du sol, le sommet des objets statiques, et deux **évidences d'obstacle**
+  de 0 à 8, pour deux usages (voir [exploration/README.md](../exploration/README.md), § 1).
+  - **Ce qui s'y tient maintenant** (`live`). Elle monte quand un scan trouve des
+    retours entre 0,2 m et `robot_clearance_m` (1,3 m) au-dessus du sol local, quel
+    que soit leur vote dynamique ; elle baisse quand le scan n'y voit plus que du
+    sol, ou quand un rayon traverse l'endroit et touche plus loin (jusqu'à 30 m ;
+    au-delà de 3 m du capteur, seulement si rien n'y a été touché depuis 4 scans,
+    pour ne pas faire clignoter les feuillages).
+  - **Ce qui y reste** (`obstacle`, celle de la carte commune). Elle ne monte que
+    lorsque des retours **non dynamiques** ont été trouvés dans la colonne pendant
+    2 s de temps capteur (une série s'interrompt après 1 s sans retour) : ce qui
+    passe ne reste jamais aussi longtemps dans une colonne de 25 cm. Elle baisse
+    comme la première.
+- **Hauteur du sol**. Le terrain ne bouge pas : une observation qui s'accorde à
+  15 cm près avec la hauteur fusionnée y est moyennée ; sinon c'est une autre
+  surface, mise de côté.
+  - *Plus basse* : le vrai sol apparaît sous ce qu'on avait pris pour lui (le toit
+    d'une voiture partie, un buisson). Deux scans d'accord suffisent.
+  - *Plus haute* : c'est peut-être quelque chose qui passe. Elle ne devient le sol
+    qu'après avoir été vue 4 s sans que rien de plus bas ne soit aperçu.
+  - *Colonne encore inconnue* : prise aussitôt si elle prolonge le terrain connu
+    autour (à 30 cm près) ou si la carte a moins de 2 s ; isolée, ou en saillie,
+    elle attend 2 s. Là où le lidar ne voit pas le sol (au-delà de 15 m, entre deux
+    nappes), le bas d'une voiture qui passe est le point le plus bas en vue, et il
+    était pris pour une butte.
+
+  Avant le 3 décembre 2026 toute observation « sol » était moyennée : le terrain
+  montait jusqu'à un mètre sur le trajet des voitures et la carte se couvrait de
+  fausses pentes.
+- **Vue locale** (`local_columns(n)`). Le cache garde ce que chacun des 60 derniers
+  scans a vu des colonnes à moins de 16 m du capteur (hauteur du sol, retours à
+  hauteur de corps, colonnes traversées). `local_columns(n)` rend ce que les `n`
+  derniers disent à eux seuls : la hauteur la plus basse sur laquelle ils
+  s'accordent, et une évidence calculée comme `live` mais partie de zéro au plus
+  ancien de ces scans. C'est la matière de la vue de chaque robot.
 - **Correction du sol** (`ground_refine`) : un point « sol » 0,5 m au-dessus du
   terrain déjà établi est retiré, un point posé dessus est ajouté.
 - **Publication** : à l'instantané, ce qui a été enregistré à hauteur de corps là où

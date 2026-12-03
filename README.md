@@ -9,7 +9,9 @@ autour d'un poste pour signaler qui s'en approche.
   dynamique ; carte d'élévation ; objets mobiles suivis avec leur vitesse.
 - **Fusionner** : les cartes des robots dans un repère commun, contrôlées en
   continu pour qu'un changement de repère ne les dédouble pas.
-- **Explorer** : une carte de traversabilité partagée, des zones à découvrir
+- **Explorer** : une carte de traversabilité partagée qui ne garde que ce qui
+  reste, et pour chaque robot sa propre vue, faite de ses derniers scans, de ce qu'il
+  peut franchir maintenant ; des zones à découvrir
   réparties entre les robots, des trajets et des commandes de vitesse ; pour un robot
   voiture (le Patrol), des trajets qui respectent son rayon de braquage, marche
   arrière comprise.
@@ -62,7 +64,7 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [perception/](perception/) | Du scan à la carte : sol, dynamique, élévation, objets, cohérence, caméra | [perception/README.md](perception/README.md) |
 | [sources/](sources/) | D'où viennent les scans : ROS 2, Zenoh, monde simulé de la démo | [sources/README.md](sources/README.md) |
 | [assistant/](assistant/) | Optimus, l'assistant à qui l'on parle : OpenAI, outils, réglages | [assistant/README.md](assistant/README.md) |
-| [exploration/](exploration/) | Carte de traversabilité, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
+| [exploration/](exploration/) | Carte commune et vue de chaque robot, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
 | [surveillance/](surveillance/) | Garde d'un poste : contacts de la flotte, alliés et ennemis, alerte | [surveillance/README.md](surveillance/README.md) |
 | [tools/](tools/) | Outils en ligne de commande : dépendances, enregistrement, évaluation, vidéo | [tools/README.md](tools/README.md) |
 | [tests/](tests/) | Tests automatiques de chaque partie | [tests/README.md](tests/README.md) |
@@ -89,7 +91,8 @@ dépendances de `vendor/`).
         │  5. objets mobiles              objects.Tracker
         ▼
   Explorer, un pour la flotte                                   exploration/explore.py
-        │  carte de traversabilité commune → zones, puis rondes → trajets → cmd_vel
+        │  carte de traversabilité commune → zones, puis rondes
+        │  vue de chaque robot (ses derniers scans) → trajets → cmd_vel
         │
   Watch, si la scène a un poste à garder                        surveillance/watch.py
         │  objets suivis par tous les robots → contacts → allié / ennemi → alerte

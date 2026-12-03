@@ -10,9 +10,44 @@
 Un `Explorer` pour toute la flotte, avec deux boucles : la **planification** (une
 fois par seconde) et la **conduite** (dix fois par seconde).
 
-## 1. La carte de traversabilité (`build_map`)
+## 1. Deux cartes : la carte commune (`build_map`) et la vue de chaque robot (`local_view`)
 
-Une seule carte 2D, en cellules de 25 cm, reconstruite à chaque cycle à partir des
+Deux questions, deux cartes.
+
+**Où aller ?** La **carte commune**, celle de toute la flotte, qui s'accumule et
+se garde : elle dit ce qui est exploré, où sont les frontières, et par où passer
+loin du robot. Elle ne retient que **ce qui reste** : le sol, et ce qui s'est tenu
+au même endroit deux secondes sans être jugé mobile
+([perception/README.md](../perception/README.md), § 2). Une voiture, un piéton ou
+un autre robot qui passe n'y laisse rien.
+
+**Où puis-je rouler maintenant ?** La **vue du robot** : dans un rayon de
+`local_radius_m` (10 m) autour de lui, ce que disent ses `local_scans` (15) derniers
+scans, et eux seuls.
+
+- Ce qui s'y tient compte **tout de suite**, quoi que ce soit (mobile ou non,
+  autre robot compris), dès que deux de ces scans l'ont touché.
+- Ce que ces scans ne voient plus **n'existe plus** pour le robot, même si la carte
+  commune en a gardé une trace : rien ne s'y accumule.
+- Les pentes viennent du sol vu par ces scans, là où ils en ont vu assez.
+- Là où ces scans ne voient rien (sous le robot, derrière un mur), et au-delà du
+  rayon, la vue est la carte commune : un muret trop bas et trop proche pour le
+  lidar reste là où il a été vu de loin.
+
+Le trajet de chaque robot est cherché sur sa vue ; la page affiche la carte commune
+avec, autour de chaque robot, sa vue. `"local_radius_m": 0` revient à une seule
+carte.
+
+Jusqu'au 3 décembre 2026 il n'y avait qu'une carte pour les deux questions. Chaque
+retour de tout ce qui était passé y était écrit, et n'en était effacé que si un
+robot revoyait le sol au même endroit. Mesuré sur la démo 1 (`tools/evaluate_exploration.py`,
+7 min, trois robots) : 100 à 380 faux obstacles et 130 à 300 fausses pentes en
+permanence, presque tous sur le trajet des voitures et des piétons ; les routes se
+bordaient d'obstacles qui n'existaient pas et les robots n'avaient plus où aller.
+
+### La carte commune
+
+Une carte 2D, en cellules de 25 cm, reconstruite à chaque cycle à partir des
 colonnes d'élévation de tous les robots recalés.
 
 - **Fusion** : la hauteur du sol est la moyenne pondérée par le nombre
@@ -226,6 +261,7 @@ suivre) ; rien n'a encore roulé sur le vrai robot.
 | `inspect_radius_m` | 3 | rayon tenu pour inspecté autour du trajet |
 | `patience_s` | 25 | temps sans progrès avant abandon d'une zone, ou d'un point donné à la main |
 | `goto_tolerance_m` | 0,4 | distance à laquelle un robot envoyé à la main s'arrête de son point |
+| `local_scans`, `local_radius_m` | 15 ; 10 | vue de chaque robot : nombre de ses derniers scans qui la font, et rayon autour de lui ; rayon 0 : la carte commune seule |
 | `recheck_s` | 20 | période de comparaison des cartes entre robots |
 | `autostart` | non | part sans attendre le bouton (démo) |
 

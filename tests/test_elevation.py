@@ -56,6 +56,70 @@ class ElevationTests(unittest.TestCase):
         self.assertEqual(metrics['ground_promoted'], 1)
 
 
+    def column(self, x, y):
+        rows = self.cache.columns()
+        cell = self.cache.elevation_cell
+        return rows[(rows[:, 0] == np.floor(x/cell)) & (rows[:, 1] == np.floor(y/cell))]
+
+    def test_passing_roof_called_ground_does_not_raise_the_terrain(self):
+        floor = plane()
+        for index in range(15):
+            self.feed(floor, np.ones(len(floor), dtype=bool), index*.2)
+        # For 1.2 s the ground of one place comes back 30 cm too high (the underside of
+        # a car, called ground where the LiDAR does not see the real one).
+        raised = floor.copy()
+        there = (np.abs(raised[:, 0]-3) < 0.5) & (np.abs(raised[:, 1]) < 0.5)
+        raised[there, 2] = 0.3
+        for index in range(15, 21):
+            self.feed(raised, np.ones(len(floor), dtype=bool), index*.2)
+        self.assertAlmostEqual(float(self.column(3.05, 0.05)[0, 2]), 0.0, places=3)
+        for index in range(21, 25):
+            self.feed(floor, np.ones(len(floor), dtype=bool), index*.2)
+        self.assertAlmostEqual(float(self.column(3.05, 0.05)[0, 2]), 0.0, places=3)
+
+    def test_real_ground_seen_under_what_was_taken_for_it_wins_at_once(self):
+        floor = plane()
+        raised = floor.copy()
+        there = (np.abs(raised[:, 0]-3) < 0.5) & (np.abs(raised[:, 1]) < 0.5)
+        raised[there, 2] = 0.6
+        for index in range(15):                 # a new map takes what it sees
+            self.feed(raised, np.ones(len(floor), dtype=bool), index*.2)
+        self.assertAlmostEqual(float(self.column(3.05, 0.05)[0, 2]), 0.6, places=3)
+        for index in range(15, 17):             # two scans that agree on something lower
+            self.feed(floor, np.ones(len(floor), dtype=bool), index*.2)
+        self.assertAlmostEqual(float(self.column(3.05, 0.05)[0, 2]), 0.0, places=3)
+
+    def test_ground_alone_far_from_the_known_terrain_waits(self):
+        floor = plane(size=3.0)
+        for index in range(15):
+            self.feed(floor, np.ones(len(floor), dtype=bool), index*.2)
+        # A patch of "ground" 5 m beyond the known terrain and 0.4 m above it, for 1 s.
+        patch = plane(size=0.5, z=0.4)+[8.0, 0.0, 0.0]
+        both = np.vstack((floor, patch))
+        for index in range(15, 20):
+            self.feed(both, np.ones(len(both), dtype=bool), index*.2)
+        self.assertTrue(np.isnan(self.column(8.05, 0.05)[0, 2]))
+        for index in range(20, 28):             # it is still there 2 s later: it is ground
+            self.feed(both, np.ones(len(both), dtype=bool), index*.2)
+        self.assertAlmostEqual(float(self.column(8.05, 0.05)[0, 2]), 0.4, places=3)
+
+    def test_local_ground_is_what_the_last_scans_agree_on(self):
+        floor = plane()
+        for index in range(20):
+            self.feed(floor, np.ones(len(floor), dtype=bool), index*.2)
+        raised = floor.copy()
+        there = (np.abs(raised[:, 0]-3) < 0.5) & (np.abs(raised[:, 1]) < 0.5)
+        raised[there, 2] = 0.3
+        for index in range(20, 23):
+            self.feed(raised, np.ones(len(floor), dtype=bool), index*.2)
+        rows = self.cache.local_columns(10)
+        cell = self.cache.elevation_cell
+        here = rows[(rows[:, 0] == np.floor(3.05/cell)) & (rows[:, 1] == np.floor(0.05/cell))][0]
+        self.assertAlmostEqual(float(here[2]), 0.0, places=3)      # the lowest these scans agree on
+        self.assertEqual(int(here[3]), 10)                          # scans that saw the ground there
+        self.assertEqual(len(self.cache.local_columns(0)), 0)
+
+
 class VegetationTests(unittest.TestCase):
     def test_grass_is_ground_but_legs_are_not(self):
         rng = np.random.default_rng(1)
