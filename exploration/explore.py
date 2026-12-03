@@ -142,6 +142,33 @@ GIVEWAY_CONFIRM_S = 0.3          # ... and has stayed in its way this long
 GIVEWAY_HOLD_S = 1.0             # the robot sets off again once nothing was there this long
 OWN_BODY_M = 1.5                 # a "moving object" this close to a robot is that robot itself
 DYNAMIC_CLASS = 3                # class of a moving point in a scan (viewer/README.md)
+NARROW_COST = 16.0               # a cell of a narrow way (pass_out_m) costs this many open cells...
+NARROW_COST_RISE = 8.0           # ... and this many more at its narrowest
+# In a narrow way, and from NARROW_AHEAD_M before it, a robot follows its way closely and
+# straight: it aims NARROW_LOOKAHEAD_M ahead instead of `lookahead_m`, lines itself up
+# within NARROW_ALIGNED_RAD before it advances, and turns on the spot only where its
+# rectangle has room on the map (pivot_clear). Without that room it steers while it
+# advances (target less than NARROW_STEER_RAD off its heading), backs out when its way
+# lies behind it, and otherwise reports the way blocked.
+NARROW_AHEAD_M = 2.0
+NARROW_RUN_UP_CELLS = 8          # the straight line of a narrow way begins this many cells before it
+NARROW_LINE_FAN_RAD = 0.5        # that line: within this angle of the way the search found...
+NARROW_LINE_SHIFT_CELLS = 1.5    # ... and this close to its narrowest cell
+NARROW_LOOKAHEAD_M = 0.6
+NARROW_ALIGNED_RAD = 0.15
+NARROW_STEER_RAD = 0.6
+NARROW_SPEED_MPS = 0.25
+NARROW_REVERSE_MPS = 0.2
+NARROW_TURN_RPS = 0.3            # steering while it advances; a turn on the spot keeps `turn_rps`
+NARROW_PIVOT_LEAST_RPS = 0.25    # slower than this, a robot does not turn on the spot at all
+NARROW_SIDE_M = 0.03             # the live scan must leave its width plus this clear, each side
+# Before each command of a robot with narrow ways, its rectangle is moved along that
+# command over the map: FOOTPRINT_HORIZON_S ahead (0.3 m at 0.3 m/s, twice what it needs
+# to stop), a pose every FOOTPRINT_STEP_S, a turn on the spot every FOOTPRINT_TURN_STEP_RAD.
+FOOTPRINT_HORIZON_S = 1.0
+FOOTPRINT_STEP_S = 0.2
+FOOTPRINT_TURN_STEP_RAD = 2*math.pi/128     # a whole number of them in a turn: the same headings after ±π
+FOOTPRINT_SLACK_M = 0.03         # with half a cell, more than half the diagonal of a cell: all of it counts
 BODY_LOW_M = 0.2                 # returns between these heights above the ground are in
 BODY_HIGH_M = 1.3                # the way of a robot body
 GROUND_CLASS = 1                 # class of a ground point in a scan (viewer/README.md)
@@ -160,7 +187,7 @@ STEP_PATIENCE_S = 45.0           # wall time after which a move that cannot end 
 # with its own body: these keys of its entry in robots.json (bodies.json gives them by
 # model), else those of "exploration".
 BODY_KEYS = ('robot_radius_m', 'body_radius_m', 'safety_m', 'max_slope_deg', 'max_step_m',
-             'height_m', 'width_m')
+             'height_m', 'width_m', 'length_m', 'pass_radius_m')
 
 
 def robot_body(robot_config, config):
@@ -171,7 +198,11 @@ def robot_body(robot_config, config):
     max_slope_deg   steepest slope it climbs;
     max_step_m      it rolls or steps over what stands lower (default: the 0.2 m of the map);
     height_m        it passes under what hangs higher (default: the 1.3 m of the map);
-    width_m         its width, for the corridor of the live checks."""
+    width_m         its width, for the corridor of the live checks;
+    length_m        its length: with its width, the rectangle checked against the map
+                    before each command (footprint_clear);
+    pass_radius_m   circle it needs to drive straight past something, smaller than
+                    robot_radius_m, the circle it needs to turn on the spot (pass_out_m)."""
     return {key: robot_config.get(key, config.get(key)) for key in BODY_KEYS}
 
 
@@ -197,6 +228,178 @@ def keep_out_m(body):
     robot) must stay."""
     radius = body['robot_radius_m'] if body['body_radius_m'] is None else body['body_radius_m']
     return radius+body['safety_m']
+
+
+def pass_out_m(body):
+    """How far from an obstacle the middle of a robot that drives straight past it must
+    stay: its `pass_radius_m` plus its safety distance. None for a robot without
+    `pass_radius_m` (it keeps keep_out_m everywhere) and for a car-like one.
+
+    A Scout 2.0 is 0.93 m long and 0.70 m wide: 0.58 m from its middle to a corner, which
+    is what it sweeps when it turns on the spot, and 0.35 m to its side, which is all it
+    needs to drive along a table. Kept 0.65 m from everything, it found no way through a
+    hall whose aisles are 1.2 m wide between the chairs (3 Dec 2026)."""
+    if body.get('pass_radius_m') is None or body['body_radius_m'] is not None:
+        return None
+    return min(body['pass_radius_m']+body['safety_m'], keep_out_m(body))
+
+
+def trail_radius_m(body):
+    """How far around the points of its trail a robot has certainly covered the ground: its
+    radius; half its width for a robot with narrow ways (pass_out_m), which drives 0.5 m
+    from a wall that its radius would wipe off the map behind it."""
+    if pass_out_m(body) is not None and body['width_m'] is not None:
+        return body['width_m']/2
+    return body['robot_radius_m']
+
+
+def footprint(body):
+    """(half length, half width) of the rectangle of a robot with narrow ways, None for
+    the others. Without `length_m`: the longest rectangle of that width inside its circle."""
+    if pass_out_m(body) is None or body['width_m'] is None:
+        return None
+    half_width = body['width_m']/2
+    if body['length_m'] is not None:
+        return body['length_m']/2, half_width
+    return math.sqrt(max(body['robot_radius_m']**2-half_width**2, half_width**2)), half_width
+
+
+def solid_around(view, x, y, reach):
+    """(dx, dy) in metres, from (x, y), of the cells within `reach` where something stands
+    (view.solid: the obstacles as seen, before the robot's own place is cleared)."""
+    cell = view.cell
+    i, j = view.index(x, y)
+    r = int(math.ceil(reach/cell))+1
+    i0, i1 = max(i-r, 0), min(i+r+1, view.shape[0])
+    j0, j1 = max(j-r, 0), min(j+r+1, view.shape[1])
+    if i0 >= i1 or j0 >= j1:
+        return np.empty(0), np.empty(0)
+    ii, jj = np.nonzero(view.solid[i0:i1, j0:j1])
+    return (jj+j0+view.x0+.5)*cell-x, (ii+i0+view.y0+.5)*cell-y
+
+
+def under_footprint(dx, dy, x, y, yaw, size, margin):
+    """Which of the cells (dx, dy: metres from the origin of solid_around) lie under the
+    rectangle `size` of a robot standing at (x, y, yaw) from that origin: those whose
+    middle is closer than `margin` to it (footprint_margin_m)."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    along, across = (dx-x)*c+(dy-y)*s, -(dx-x)*s+(dy-y)*c
+    beyond_end, beyond_side = np.maximum(np.abs(along)-size[0], 0), np.maximum(np.abs(across)-size[1], 0)
+    return beyond_end**2+beyond_side**2 < margin*margin
+
+
+def footprint_margin_m(cell):
+    """How close to the rectangle of a robot the middle of a cell may be before the cell
+    counts as under it: any of the cell may hold what was seen there."""
+    return cell/2+FOOTPRINT_SLACK_M
+
+
+def turn_room_m(body, cell):
+    """How far from the middle of the robot the nearest cell where something stands must
+    be for it to turn on the spot whatever its heading: its keep-out, and no less than
+    what its rectangle sweeps (pivot_clear then holds for any turn)."""
+    size = footprint(body)
+    if size is None:
+        return keep_out_m(body)
+    return max(keep_out_m(body), math.hypot(*size)+footprint_margin_m(cell))
+
+
+def command_clear(view, pose, linear, angular, size, horizon_s=None, turn=None):
+    """True when the rectangle of the robot meets nothing new on the map while it obeys
+    (linear, angular) for FOOTPRINT_HORIZON_S from `pose` (x, y, yaw). What already lies
+    under it does not count: a robot that woke up against something may still leave.
+    turn: how far it has to turn at most, in radians; it goes straight after that (its
+    turn rate falls with what is left to turn: a second at the rate of now overshoots)."""
+    horizon_s = FOOTPRINT_HORIZON_S if horizon_s is None else horizon_s
+    x0, y0, yaw = pose
+    reach = math.hypot(*size)+abs(linear)*horizon_s+view.cell
+    dx, dy = solid_around(view, x0, y0, reach)
+    if not len(dx):
+        return True
+    margin = footprint_margin_m(view.cell)
+    already = under_footprint(dx, dy, 0.0, 0.0, yaw, size, margin)
+    steps = max(1, int(math.ceil(horizon_s/FOOTPRINT_STEP_S)))
+    dt = horizon_s/steps
+    x = y = 0.0
+    left = math.inf if turn is None else abs(turn)
+    for _ in range(steps):
+        turned = math.copysign(min(abs(angular)*dt, left), angular)
+        left -= abs(turned)
+        yaw += turned
+        x += linear*math.cos(yaw)*dt
+        y += linear*math.sin(yaw)*dt
+        if (under_footprint(dx, dy, x, y, yaw, size, margin) & ~already).any():
+            return False
+    return True
+
+
+def pivot_clear(view, pose, turn, size):
+    """True when the robot at `pose` (x, y, yaw) can turn by `turn` radians on the spot
+    without its rectangle meeting anything new on the map."""
+    x0, y0, yaw = pose
+    dx, dy = solid_around(view, x0, y0, math.hypot(*size)+view.cell)
+    if not len(dx):
+        return True
+    margin = footprint_margin_m(view.cell)
+    already = under_footprint(dx, dy, 0.0, 0.0, yaw, size, margin)
+    # The headings looked at are the same from one call to the next (multiples of the
+    # step, and where the turn ends): a turn found clear stays so while it is made.
+    step = FOOTPRINT_TURN_STEP_RAD
+    low, high = sorted((yaw, yaw+turn))
+    headings = [k*step for k in range(int(math.floor(low/step))+1, int(math.ceil(high/step)))]+[yaw+turn]
+    for heading in headings:
+        if (under_footprint(dx, dy, 0.0, 0.0, heading, size, margin) & ~already).any():
+            return False
+    return True
+
+
+def narrow_here(view, points, nearest, x, y, reach):
+    """True when something stands closer than `reach` (what the robot needs to turn on the
+    spot) to the robot or to its way over the next NARROW_AHEAD_M: it is in a narrow way,
+    or about to enter one."""
+    def close(px, py):
+        dx, dy = solid_around(view, px, py, reach)
+        return bool(len(dx)) and bool((dx*dx+dy*dy < reach*reach).any())
+    if close(x, y):
+        return True
+    # Along the way, a look every cell: its points may lie more than a metre apart.
+    left, before = NARROW_AHEAD_M, (x, y)
+    for k in range(nearest, len(points)):
+        length = math.hypot(points[k][0]-before[0], points[k][1]-before[1])
+        steps = max(1, int(math.ceil(min(length, left)/view.cell)))
+        for step in range(1, steps+1):
+            along = min(length, left)*step/steps
+            share = along/length if length > 0 else 1.0
+            if close(before[0]+(points[k][0]-before[0])*share, before[1]+(points[k][1]-before[1])*share):
+                return True
+        left -= length
+        if left <= 0:
+            break
+        before = points[k]
+    return False
+
+
+def point_ahead(points, x, y, ahead):
+    """The point of the way `points` (N×2) that lies `ahead` metres along it from where
+    the robot stands beside it; its end when the way is shorter. Unlike the first point
+    of the way farther than `ahead`, it cuts no corner: a robot that aims at it joins
+    each stretch of its way before the next one."""
+    best, position, following = None, points[-1], len(points)
+    for k in range(len(points)-1):
+        stretch = points[k+1]-points[k]
+        length2 = float(stretch @ stretch)
+        share = 0.0 if length2 == 0 else float(np.clip((np.array([x, y])-points[k]) @ stretch/length2, 0, 1))
+        foot = points[k]+share*stretch
+        gap = math.hypot(foot[0]-x, foot[1]-y)
+        if best is None or gap < best-1e-9:
+            best, position, following = gap, foot, k+1
+    for k in range(following, len(points)):
+        length = math.hypot(*(points[k]-position))
+        if length >= ahead:
+            return position+(points[k]-position)*(ahead/length) if length > 0 else position
+        ahead -= length
+        position = points[k]
+    return points[-1]
 
 
 def corridor_half_width_m(body):
@@ -396,18 +599,32 @@ def slopes(ground, observed, cell, blind_radius_m):
 
 
 def traversal(known, lethal, slope, body, config, cell):
-    """Where a robot of `body` can be, and at what cost: (passable, free, cost). `lethal`:
-    cells a robot must not touch; it is kept away from them by its radius and its safety
-    margin (keep_out_m: car-like robots covered by several circles, their `body_circles_m`,
-    car_planner.py, by the radius of one of those circles)."""
+    """Where a robot of `body` can be, and at what cost: (passable, free, cost, wide).
+    `lethal`: cells a robot must not touch; it is kept away from them by its radius and
+    its safety margin (keep_out_m: car-like robots covered by several circles, their
+    `body_circles_m`, car_planner.py, by the radius of one of those circles).
+
+    wide: the free cells where the robot has room to turn on the spot. They are all the
+    free cells, except for a body with `pass_radius_m`: its free cells also hold the
+    narrow ways, closer to the obstacles (pass_out_m), that it can only drive straight
+    through. A narrow way costs NARROW_COST to NARROW_COST+NARROW_COST_RISE a cell: taken
+    when the way round is long, or when there is none."""
     clearance = edt(~lethal)*cell if lethal.any() else np.full(lethal.shape, 1e3)
     passable = known & ~lethal
     keep_out = keep_out_m(body)
-    free = passable & (clearance >= keep_out)
+    wide = passable & (clearance >= keep_out)
     near = np.clip(1-(clearance-keep_out)/config['margin_m'], 0, 1)
-    cost = (1+8*near**2+2*np.clip(slope/body['max_slope_deg'], 0, 1)**2).astype(np.float32)
+    steepness = 2*np.clip(slope/body['max_slope_deg'], 0, 1)**2
+    cost = (1+8*near**2+steepness).astype(np.float32)
+    pass_out = pass_out_m(body)
+    free = wide
+    if pass_out is not None and pass_out < keep_out:
+        free = passable & (clearance >= pass_out)
+        tight = np.clip((keep_out-clearance)/(keep_out-pass_out), 0, 1)
+        narrow = free & ~wide
+        cost[narrow] = (NARROW_COST+NARROW_COST_RISE*tight+steepness)[narrow]
     cost[~free] = 0
-    return passable, free, cost
+    return passable, free, cost, wide
 
 
 def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=(),
@@ -513,20 +730,24 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
             continue
         body_obstacles = obstacles[key] & ~driven
         steep = known & ~body_obstacles & ~driven & (slope > body['max_slope_deg'])
-        passable, free, cost = traversal(known, body_obstacles | steep | bumps, slope, body, config, cell)
-        # Frontier: free cells touching an unknown area large enough to matter.
-        body_frontier = free & near_unknown
+        lethal = body_obstacles | steep | bumps
+        passable, free, cost, wide = traversal(known, lethal, slope, body, config, cell)
+        # Frontier: free cells touching an unknown area large enough to matter. A robot
+        # is sent where it can turn round: a narrow way is a way through, not a place to go.
+        body_frontier = wide & near_unknown
         cls = classes(passable, free, steep, body_obstacles, body_frontier)
         if sized(body):
             passable_marks(cls, slices, sliced, body)
         grid.views[key] = SimpleNamespace(cls=cls, cost=cost, free=free, frontier=body_frontier,
-                                          obstacle=body_obstacles, steep=steep)
+                                          obstacle=body_obstacles, steep=steep, wide=wide, lethal=lethal,
+                                          solid=obstacles[key])
         frontier |= body_frontier
     first = grid.views[body_key(bodies[0])]
     grid.known, grid.driven, grid.bumps = known, driven, bumps
     grid.obstacle, grid.steep = first.obstacle, first.steep
     grid.slices, grid.sliced = slices, sliced
     grid.cls, grid.terrain, grid.cost, grid.slope, grid.free = first.cls, terrain, first.cost, slope, first.free
+    grid.wide, grid.lethal, grid.solid = first.wide, first.lethal, first.solid
     grid.frontier, grid.unknown = frontier, worth
     grid.explored_m2 = float(seen.sum()*cell*cell)
     grid.zones = zones(grid, config)
@@ -682,10 +903,12 @@ def local_view(grid, rows, pose, config, body=None):
     body = body or robot_body({}, config)
     shared = grid.views.get(body_key(body)) if hasattr(grid, 'views') else None
     shared = shared or SimpleNamespace(cls=grid.cls, cost=grid.cost, obstacle=grid.obstacle,
-                                       frontier=grid.frontier)
+                                       frontier=grid.frontier, wide=getattr(grid, 'wide', None),
+                                       lethal=getattr(grid, 'lethal', None), solid=getattr(grid, 'solid', None))
     view = Grid(grid.cell, grid.x0, grid.y0, grid.shape)
     view.__dict__.update(grid.__dict__)
-    view.cls, view.cost = shared.cls, shared.cost
+    view.cls, view.cost, view.wide, view.lethal = shared.cls, shared.cost, shared.wide, shared.lethal
+    view.solid = shared.solid
     radius = config['local_radius_m']
     if pose is None or radius <= 0 or rows is None or not len(rows):
         return view
@@ -740,7 +963,8 @@ def local_view(grid, rows, pose, config, body=None):
     slope = np.where(supported, slope, grid.slope[window])
     known = grid.known[window] | seen
     steep = known & ~obstacle & ~driven & (slope > body['max_slope_deg'])
-    passable, free, cost = traversal(known, obstacle | steep | grid.bumps[window], slope, body, config, cell)
+    lethal = obstacle | steep | grid.bumps[window]
+    passable, free, cost, wide = traversal(known, lethal, slope, body, config, cell)
 
     # Applied a little beyond the radius: the clearances there take the corrected cells into account.
     patch = gap <= (reach+edge)**2
@@ -752,6 +976,15 @@ def local_view(grid, rows, pose, config, body=None):
     view.cost, view.cls = shared.cost.copy(), shared.cls.copy()
     view.cost[window][patch] = cost[patch]
     view.cls[window][patch] = cls[patch]
+    if shared.wide is not None and shared.lethal is not None:
+        view.wide, view.lethal = shared.wide.copy(), shared.lethal.copy()
+        view.wide[window][patch] = wide[patch]
+        view.lethal[window][patch] = lethal[patch]
+    if shared.solid is not None:
+        # What stands there as these scans and the shared map have it, the robot's own
+        # place included: the map its rectangle is checked against (command_clear).
+        view.solid = shared.solid.copy()
+        view.solid[window][patch] = (standing | (shared.solid[window] & ~clear))[patch]
     view.window = (window, patch)
     return view
 
@@ -794,6 +1027,102 @@ def line_free(cost, a, b):
     return bool((cost[ii, jj] > 0).all())
 
 
+def narrow_line(cost, through, towards, before, after):
+    """(point, unit vector), in cells (row, column), of the straight line a robot drives
+    through a narrow way: of those that pass within NARROW_LINE_SHIFT_CELLS of the cell
+    `through`, within NARROW_LINE_FAN_RAD of the direction `towards`, the one that keeps
+    farthest from the sides, that is, with the lowest cost from `before` cells before
+    `through` to `after` cells after it (a closed cell on it rules a line out). None
+    when there is none. The search's own way through is a cell wide and bends with the
+    grid: no line to drive a 0.9 m chassis along."""
+    towards = np.asarray(towards, dtype=np.float64)
+    if not towards.any():
+        return None
+    base = math.atan2(towards[1], towards[0])
+    angles = base+np.linspace(-NARROW_LINE_FAN_RAD, NARROW_LINE_FAN_RAD, 49)
+    shifts = np.linspace(-NARROW_LINE_SHIFT_CELLS, NARROW_LINE_SHIFT_CELLS, 7)
+    steps = np.arange(-before, after+0.25, 0.5)
+    along = np.stack((np.cos(angles), np.sin(angles)), axis=-1)             # (angles, 2)
+    across = np.stack((-along[:, 1], along[:, 0]), axis=-1)
+    points = (np.asarray(through, dtype=np.float64)+shifts[None, :, None, None]*across[:, None, None, :]
+              + steps[None, None, :, None]*along[:, None, None, :])       # (angles, shifts, steps, 2)
+    where = [points[..., 0], points[..., 1]]
+    closed = ndimage.map_coordinates((cost <= 0).astype(np.float32), where, order=0, mode='constant', cval=1.0)
+    # Beside a closed cell a line pays as for the narrowest of ways, and more.
+    price = ndimage.map_coordinates(np.where(cost > 0, cost, NARROW_COST+2*NARROW_COST_RISE).astype(np.float32),
+                                    where, order=1, mode='nearest')
+    total = price.sum(axis=-1)
+    total[closed.any(axis=-1)] = np.inf
+    # Of two lines as good, the one nearest to what was asked.
+    total += 1e-3*(np.abs(angles-base)[:, None]+np.abs(shifts)[None, :])
+    best = np.unravel_index(int(np.argmin(total)), total.shape)
+    if not np.isfinite(total[best]):
+        return None
+    return np.asarray(through, dtype=np.float64)+shifts[best[1]]*across[best[0]], along[best[0]]
+
+
+def straight_narrow_ways(cells, cost, run_up):
+    """The way `cells` (dense, from the search) cut where it goes through narrow ways:
+    [piece, ...], each a list of (row, column), the end of one being the start of the next.
+    A narrow way is driven on one straight line along the axis of its gap, begun `run_up`
+    cells before it and ended as far after it, where the robot has room to turn: it
+    enters lined up, and has left before it turns again. The pieces between them are
+    the search's own, to be straightened as usual (trace). Where no such line fits (a
+    narrow way that bends, no room before it), the way is left as the search made it."""
+    in_narrow = np.array([cost[c] >= NARROW_COST for c in cells])
+    pieces, cursor, begin = [], 0, None       # begin: where the piece being built starts, when not at cells[cursor]
+    k, last = 0, len(cells)-1
+    while k <= last:
+        if not in_narrow[k]:
+            k += 1
+            continue
+        a = b = k
+        while b < last and in_narrow[b+1:b+4].any():      # a few open cells do not end it
+            b += 1+int(np.argmax(in_narrow[b+1:b+4]))
+        k = b+1
+        narrowest = a+int(np.argmax([cost[c] for c in cells[a:b+1]]))
+        towards = np.subtract(cells[min(b+1, last)], cells[max(a-1, 0)])
+        reach = [math.dist(cells[narrowest], cells[n]) for n in (a, b)]
+        line = narrow_line(cost, cells[narrowest], towards, reach[0], reach[1])
+        if line is None:
+            continue
+        middle, direction = line
+        along = [float((np.asarray(c)-middle) @ direction) for c in (cells[a], cells[b])]
+
+        def open_point(offset, step):
+            """The first cell on the axis, from `offset` outwards, where the robot can turn."""
+            for extra in range(run_up, 3*run_up+1):
+                point = middle+(offset+step*extra)*direction
+                cell = (int(round(point[0])), int(round(point[1])))
+                if not (0 <= cell[0] < cost.shape[0] and 0 <= cell[1] < cost.shape[1]):
+                    return None
+                if 0 < cost[cell] < NARROW_COST:
+                    return cell
+            return None
+        start = cells[cursor] if begin is None else begin
+        inside = a-cursor <= run_up and begin is None      # the robot is in it, or at its mouth
+        entry = start if inside else open_point(min(along), -1)
+        leave = cells[last] if b == last else open_point(max(along), +1)
+        if entry is None or leave is None or not line_free(cost, entry, leave):
+            continue
+        if not inside:
+            # The search's way is followed to the cell from which the run-up is in sight.
+            reach = min(range(cursor, a+1), key=lambda n: math.dist(cells[n], entry))
+            if not line_free(cost, cells[reach], entry):
+                continue
+            piece = ([] if begin is None else [begin])+list(cells[cursor:reach+1])+[entry]
+            pieces.append(piece)
+        pieces.append([entry, leave])
+        if b == last:
+            return pieces
+        join = min(range(b+1, last+1), key=lambda n: math.dist(cells[n], leave))
+        if not line_free(cost, leave, cells[join]):
+            join = b+1
+        cursor, begin, k = join, leave, max(k, join)
+    pieces.append(([] if begin is None else [begin])+list(cells[cursor:]))
+    return pieces
+
+
 def trace(parent, cost, goal):
     """Cells from the search start to `goal`, with the needless corners removed."""
     width = cost.shape[1]
@@ -804,16 +1133,27 @@ def trace(parent, cost, goal):
         if len(cells) > cost.size:
             return []
     cells.reverse()
-    path, anchor = [cells[0]], 0
-    while anchor < len(cells)-1:
-        reach = anchor+1
-        # Farthest cell in sight, looking at most ~12 cells ahead to keep turns gentle.
-        for candidate in range(min(len(cells)-1, anchor+12), anchor+1, -1):
-            if line_free(cost, cells[anchor], cells[candidate]):
-                reach = candidate
-                break
-        path.append(cells[reach])
-        anchor = reach
+    # A corner is not cut through a narrow way (cells of NARROW_COST and more) that the
+    # search went round, and a narrow way is one straight line (straight_narrow_ways).
+    has_narrow = bool((cost >= NARROW_COST).any())
+    open_only = np.where(cost >= NARROW_COST, 0, cost) if has_narrow else cost
+    pieces = straight_narrow_ways(cells, cost, NARROW_RUN_UP_CELLS) if has_narrow else [cells]
+    path = [cells[0]]
+    for piece in pieces:
+        if len(piece) == 2 and (cost[piece[0]] >= NARROW_COST or cost[piece[1]] >= NARROW_COST
+                                or not line_free(open_only, piece[0], piece[1])):
+            path.append(piece[1])          # a narrow way: its line, as it is
+            continue
+        anchor = 0
+        while anchor < len(piece)-1:
+            reach = anchor+1
+            # Farthest cell in sight, looking at most ~12 cells ahead to keep turns gentle.
+            for candidate in range(min(len(piece)-1, anchor+12), anchor+1, -1):
+                if line_free(open_only, piece[anchor], piece[candidate]):
+                    reach = candidate
+                    break
+            path.append(piece[reach])
+            anchor = reach
     return path
 
 
@@ -955,6 +1295,7 @@ class Task:
         self.command = (0.0, 0.0)
         self.driver_status = None
         self.turning = False
+        self.view = None          # the map as this robot drives on it (local_view), for its driver
         self.history = []         # (sim stamp, x, y) for stuck detection
         self.reverse_until = 0.0
         self.blocked_since = None  # sim stamp since which something stands just ahead
@@ -1237,7 +1578,7 @@ class Explorer:
             with worker.cache_lock:
                 columns.append(worker.cache.columns(config['obstacle_score']))
                 cell = worker.cache.elevation_cell
-            radius_m = robot_body(worker.config, config)['robot_radius_m']
+            radius_m = trail_radius_m(robot_body(worker.config, config))
             with worker.state_lock:
                 robots.append(dict(id=worker.config['id'], pose=worker.pose, trail=list(worker.trail),
                                    radius_m=radius_m))
@@ -1295,6 +1636,7 @@ class Explorer:
                     with task.worker.cache_lock:
                         local = task.worker.cache.local_columns(config['local_scans'], config['obstacle_score'])
                 view = entry['grid'] = local_view(grid, local, pose, config, task.body)
+                task.view = view          # its driver checks the robot's rectangle against it
                 cost = view.cost
                 others = [o for o in tasks if o is not task and poses.get(o.id)]
                 if others:
@@ -1762,21 +2104,47 @@ class Explorer:
         points = np.asarray(path)[:, :2]
         gaps = np.hypot(*(points-[x, y]).T)
         nearest = int(np.argmin(gaps[1:]))+1 if len(points) > 2 else 1
-        target = points[-1]
-        for k in range(nearest, len(points)):
-            if math.hypot(points[k][0]-x, points[k][1]-y) >= config['lookahead_m']:
-                target = points[k]
-                break
+        # A robot with narrow ways (pass_out_m) drives them, and the last metre before
+        # them, close to its way and straight; its rectangle is checked against the map.
+        size = footprint(task.body)
+        view = task.view if size else None
+        if view is not None and getattr(view, 'solid', None) is None:
+            view = None
+        narrow = view is not None and narrow_here(view, points, nearest, x, y, turn_room_m(task.body, view.cell))
+        if narrow:
+            target = point_ahead(points, x, y, NARROW_LOOKAHEAD_M)
+        else:
+            target = points[-1]
+            for k in range(nearest, len(points)):
+                if math.hypot(points[k][0]-x, points[k][1]-y) >= config['lookahead_m']:
+                    target = points[k]
+                    break
         remaining = math.hypot(points[-1][0]-x, points[-1][1]-y)
         # A zone only has to be looked at; a point given by hand is where the robot must stand.
         if remaining < (config['goto_tolerance_m'] if kind == 'goto' else config['goal_tolerance_m']*0.6):
             return self.halt(task)
         heading = math.atan2(target[1]-y, target[0]-x)
         error = (heading-yaw+math.pi) % (2*math.pi)-math.pi
-        task.turning = abs(error) > (0.5 if task.turning else 0.9)
-        angular = float(np.clip(1.6*error, -config['turn_rps'], config['turn_rps']))
         speed = worker.config.get('speed_mps', config['speed_mps'])   # each robot its own, if given
-        linear = 0.0 if task.turning else speed*math.cos(error)**2*min(1.0, 0.3+remaining/1.5)
+        no_room = False
+        if narrow:
+            linear, angular, no_room = self.narrow_command(task, view, size, (x, y, yaw), error, remaining, speed)
+        else:
+            task.turning = abs(error) > (0.5 if task.turning else 0.9)
+            angular = float(np.clip(1.6*error, -config['turn_rps'], config['turn_rps']))
+            linear = 0.0 if task.turning else speed*math.cos(error)**2*min(1.0, 0.3+remaining/1.5)
+        # A robot with a rectangle does not advance where a corner or a side of it would
+        # come onto something. (Its turns on the spot: checked in a narrow way by
+        # narrow_command; anywhere else it has the room, turn_room_m.)
+        backing = linear < 0
+        to_turn = abs(error % (2*math.pi)-math.pi) if backing else abs(error)
+        if view is not None and linear and not command_clear(view, (x, y, yaw), linear, angular, size, turn=to_turn):
+            if command_clear(view, (x, y, yaw), linear, 0.0, size):
+                angular = 0.0                       # straight on is clear
+            elif not narrow and abs(error) > NARROW_ALIGNED_RAD:
+                linear = 0.0                        # in the open: it faces its way first
+            else:
+                linear, angular, no_room = 0.0, 0.0, True
 
         # Stuck: told to advance or to turn, yet nothing happens for several seconds
         # of the robot's own time.
@@ -1804,38 +2172,74 @@ class Explorer:
                 task.history = []
                 return self.send(task, -0.25, 0.0)
 
-        # Last line of defence: returns of the live scan standing just ahead.
-        status = None
-        if linear > 0 and len(scan) >= 16:
+        # Last line of defence: returns of the live scan standing just ahead (behind, for
+        # a robot backing out of a narrow way).
+        status, spot = None, None
+        if linear and len(scan) >= 16:
+            way = 1.0 if linear > 0 else -1.0
             cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
             c, s = math.cos(yaw), math.sin(yaw)
             dx, dy = cloud[:, 0]-x, cloud[:, 1]-y
-            ahead, side = dx*c+dy*s, -dx*s+dy*c
+            ahead, side = way*(dx*c+dy*s), -dx*s+dy*c
             base = float(worker.cache.ground_at([[x, y]], 3.0)[0])
             base = z-0.3 if math.isnan(base) else base
             height = cloud[:, 2]-base
             radius = task.body['robot_radius_m']
-            half_width = corridor_half_width_m(task.body)
+            # In a narrow way the sides are close by design: its width and a little more.
+            half_width = task.body['width_m']/2+NARROW_SIDE_M if narrow else corridor_half_width_m(task.body)
             low, high = body_band(task.body)
-            reach = radius+0.3+0.6*linear
+            reach = radius+0.3+0.6*abs(linear)
             hit = (cloud[:, 3] != 1) & (ahead > radius-0.1) & (ahead < reach) \
                 & (np.abs(side) < half_width) & (height > low) & (height < high)
             if int(hit.sum()) >= 3:
-                linear, status = 0.0, 'blocked'
-                task.blocked_since = task.blocked_since or stamp
-                if stamp-task.blocked_since > 3.0:
-                    # The map did not see it coming: mark the spot so that the next plan avoids it.
-                    self.blocked.append((float(cloud[hit, 0].mean()), float(cloud[hit, 1].mean()), 0.4,
-                                         time.monotonic()+120))
-                    task.blocked_since = None
-            else:
+                linear = 0.0
+                spot = (float(cloud[hit, 0].mean()), float(cloud[hit, 1].mean()))
+        if spot is None and no_room:
+            # No room on the map for what the way asks of the robot's body.
+            towards = yaw+math.pi if backing else heading
+            spot = (x+0.7*math.cos(towards), y+0.7*math.sin(towards))
+        if spot is not None:
+            status = 'blocked'
+            task.blocked_since = task.blocked_since or stamp
+            if stamp-task.blocked_since > 3.0:
+                # The map did not see it coming: mark the spot so that the next plan avoids it.
+                self.blocked.append((spot[0], spot[1], 0.4, time.monotonic()+120))
                 task.blocked_since = None
+        elif linear:
+            task.blocked_since = None
         with task.lock:
             task.driver_status = status
         # Gentle acceleration, immediate braking.
         previous = task.command[0]
-        linear = min(linear, previous+1.5*dt) if linear > previous else linear
+        if linear > 0:
+            linear = min(linear, max(previous, 0.0)+1.5*dt)
+        elif linear < 0:
+            linear = max(linear, min(previous, 0.0)-1.5*dt)
         self.send(task, linear, angular)
+
+    def narrow_command(self, task, view, size, pose, error, remaining, speed):
+        """(linear, angular, no room): the command of a robot in a narrow way, or about to
+        enter one, whose way lies `error` radians off its heading. See NARROW_AHEAD_M."""
+        config = self.config
+        speed = min(speed, NARROW_SPEED_MPS)*min(1.0, 0.3+remaining/1.5)
+        steer = float(np.clip(1.6*error, -NARROW_TURN_RPS, NARROW_TURN_RPS))
+        # Lined up: straight on. A turn on the spot once begun goes on to half the tolerance.
+        task.turning = abs(error) > (NARROW_ALIGNED_RAD/2 if task.turning else NARROW_ALIGNED_RAD)
+        if not task.turning:
+            return speed, steer, False
+        if pivot_clear(view, pose, error, size):
+            rate = float(np.clip(1.6*error, -config['turn_rps'], config['turn_rps']))
+            if abs(rate) < NARROW_PIVOT_LEAST_RPS:
+                rate = math.copysign(NARROW_PIVOT_LEAST_RPS, error)
+            return 0.0, rate, False
+        task.turning = False
+        if abs(error) <= NARROW_STEER_RAD:
+            return speed*math.cos(error)**2, steer, False
+        behind = error % (2*math.pi)-math.pi       # the way, seen from its rear
+        if abs(behind) <= NARROW_STEER_RAD:
+            # Its way lies behind it and it cannot turn round here: it backs out, its rear first.
+            return -NARROW_REVERSE_MPS, float(np.clip(1.6*behind, -NARROW_TURN_RPS, NARROW_TURN_RPS)), False
+        return 0.0, 0.0, True
 
     def drive_step(self, task, step, dt):
         """A short move asked for by hand (`step`): the turn first, then the straight

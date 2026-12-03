@@ -17,8 +17,10 @@
   },
   "scout_2": {
     "_source": "AgileX Scout 2.0 : 0,93 × 0,70 × 0,35 m, garde au sol 0,135 m, tourne sur place (fiche du constructeur, à vérifier sur votre modèle : un Scout Mini est plus petit).",
-    "_a_regler": "height_m dans l'entrée du robot, avec le lidar monté dessus. max_step_m et max_slope_deg : à confirmer sur le robot.",
+    "_a_regler": "height_m dans l'entrée du robot, avec le lidar monté dessus. max_step_m et max_slope_deg : à confirmer sur le robot. pass_radius_m : sa demi-largeur (0,35 m) et 10 cm ; l'enlever pour qu'il reste partout à robot_radius_m des obstacles.",
     "robot_radius_m": 0.6,
+    "pass_radius_m": 0.45,
+    "length_m": 0.93,
     "width_m": 0.70,
     "safety_m": 0.10,
     "max_step_m": 0.10,
