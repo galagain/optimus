@@ -7,7 +7,7 @@ programme ne sait pas d'où ils viennent.
 |---|---|
 | `base.py` | Ce que toute source remet au reste : `Scan`, `TransformUnavailable` |
 | `zenoh_source.py` | Robot distant, publié par un `zenoh-bridge-ros2dds` |
-| `ros_source.py` | Robot reçu par ROS 2 local (CycloneDDS), dans le conteneur |
+| `ros_source.py` | Robot reçu par ROS 2 local (CycloneDDS), dans un conteneur : `start.sh`, ou le service `optimus` du Patrol |
 | `demo_source.py` | Robot simulé de la démo, et le monde qu'il partage avec les autres |
 | `synthetic_lidar.py` | Le simulateur de LiDAR : scènes, lancer de rayons, étiquettes exactes |
 
@@ -60,10 +60,55 @@ ailleurs — jamais avec un abonnement à `**`, qui tire aussi les images.
 
 ## ROS 2 (`ros_source.py`)
 
-Importé seulement si un robot l'utilise, donc seulement dans le conteneur lancé
-par `start.sh`. Lecture seule : aucune commande ne passe par ROS dans ce programme.
-`reset_topic` (compteur de remises à zéro de l'odométrie) efface la carte du robot
-quand il change.
+Importé seulement si un robot l'utilise, donc seulement dans un conteneur ROS :
+`start.sh`, ou le service `optimus` du Patrol (`ros2_ws/docker/robot/compose.yaml` du
+dépôt du Patrol, réglages dans `robots.patrol.json`). Un nœud `optimus` pour tous les
+robots ROS.
+
+```json
+{ "id": "patrol", "topic": "velodyne_points", "frame": "odom", "base_frame": "base_link",
+  "cmd_vel_topic": "nav_vel", "explore": true, "steering": "ackermann" }
+```
+
+- **Entrées** : le nuage (`sensor_msgs/PointCloud2`, repère du capteur) et `tf`. La pose
+  à l'instant de chaque scan vient de `frame` → `base_frame` et de `base_frame` → repère
+  du nuage : sur le Patrol, `odom` → `base_link` publié par RKO-LIO, et le lidar monté à
+  l'envers décrit par l'URDF. Rien d'autre n'est lu.
+- **Heure de chaque point** : avec `"deskew": true`, le champ `point_time_field` du nuage
+  est lu aussi (`time` par défaut, en secondes, celui du pilote Velodyne, qui date le
+  nuage à la fin du tour : ses points vont de −0,1 s à 0 ; un Ouster : `t`, en
+  nanosecondes, `"point_time_unit_s": 1e-9`, nuage daté au début du tour). Le worker
+  place chaque point avec la pose du capteur à son instant (`deskewed` dans
+  `viewer/stream_worker.py`). Un nuage sans ce champ est gardé tel quel.
+- **Commande** : avec `cmd_vel_topic`, le robot est commandable
+  (`geometry_msgs/Twist`). Sur le Patrol c'est `nav_vel`, l'entrée « navigation » de
+  twist_mux : la manette et la page du téléphone passent devant, et l'entrée tombe après
+  0,5 s de silence. Rien n'est publié tant que l'exploration ne conduit pas le robot.
+- **Pose la plus récente** : lue dans `tf` dix fois par seconde, en conduite ou non ;
+  son âge est le temps réel écoulé depuis que l'odométrie a parlé. Au-delà de 2 s, le
+  robot s'arrête (« Position perdue »).
+- **Caméra** (option, `"camera"` dans la configuration du robot), pour la vue
+  sémantique. `image_topic` (`sensor_msgs/CompressedImage`, JPEG) et `info_topic`
+  (`sensor_msgs/CameraInfo`) ne sont écoutés que pendant qu'une page les demande : le
+  nœud crée les deux abonnements à la première demande et les détruit 15 s après la
+  dernière (une image du Patrol pèse 100 à 200 ko, et il en vient jusqu'à 25 par
+  seconde). Abonnements « best effort », 5 images en file : mieux vaut une image
+  perdue qu'une image en retard. La position de la caméra par rapport au lidar est
+  lue une fois, au démarrage, dans le fichier `lidar_calibration` du dossier
+  `config/calibration/` (ou de `PATROL_CALIBRATION_DIR`) : `tf` ne contient pas les
+  repères des caméras du Patrol. Un `camera_info` vide, ou d'un autre modèle que
+  `plumb_bob`, est refusé : aucune valeur n'est inventée. Fichier de calibration
+  introuvable : le robot reste sans caméra (« caméra indisponible » dans le journal)
+  et le reste marche.
+- `reset_topic` (`std_msgs/UInt32`, option) : un compteur de remises à zéro de
+  l'odométrie ; la carte du robot est effacée quand il change.
+- `ROBOT_NAME` (variable d'environnement) : l'espace de noms ROS du robot, comme dans
+  les fichiers de lancement du Patrol ; les topics relatifs et `tf` passent sous
+  `/<ROBOT_NAME>`.
+- Le topic du nuage se change sans toucher au fichier, par un renommage ROS : c'est ce
+  que fait `OPTIMUS_CLOUD` dans le service Docker (`bev/velodyne_points` sur le second
+  Orin). De même pour les deux topics de la caméra : `OPTIMUS_CAMERAS` (`bev/cameras`
+  sur le second Orin, où le service `bev_cameras` les publie).
 
 ## La démo (`demo_source.py`, `synthetic_lidar.py`)
 
@@ -96,6 +141,9 @@ détection (`tools/evaluate_detection.py`).
 - **Les robots** obéissent aux commandes de vitesse (`"drive": true`, modèle
   unicycle, arrêtés par les murs) à partir de `"start": [x, y, cap en degrés]`.
   Une commande vieille d'une demi-seconde est abandonnée.
+- **Robot voiture** : avec `"steering": "ackermann"`, le robot bouge comme le Patrol
+  (`car_motion`) : l'angle de braquage est borné (`full_lock_radius_m`), et sans
+  vitesse il ne tourne pas. Les trois robots de `robots.demo.car.json` sont réglés ainsi.
 
 **Vitesse.** Un scan simulé coûtait 115 ms dans le quartier ; il en coûte 15, et
 23 dans la forêt, si bien que les trois LiDAR tournent à leurs 5 scans par

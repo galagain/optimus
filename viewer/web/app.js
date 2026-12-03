@@ -11,7 +11,8 @@ let robots = [], focus = null;      // focus: the robot being followed, or null 
 let selected = null;                // the robot picked to be sent somewhere: the next click on the map is its order
 let mode = 'classes', connected = false, framed = false;
 let follow = true, aim = null;      // camera: follows the map until the user moves it
-let spectator = false;              // viewing from another machine: nothing to command, lighter data
+let spectator = false;              // viewing from another machine that is not an operator: nothing to command
+let remote = false;                 // viewing from another machine, operator or not: lighter data, asked less often
 let scene = null, switching = false; // what the server shows: the 'live' robots or one of the local demos
 let sceneList = [];                 // the scenes the server offers: [{id, label, title}]
 let mission = null;                 // exploration: tasks, zones, state (from /api/state)
@@ -725,8 +726,13 @@ async function loadRgb(robot) {
   } catch (error) { console.error(error); } finally { robot.rgbBusy = false; }
 }
 // Each request processes at most one frame. Leaving the view sends no further work.
-const semanticCameras = () => robots.filter(r => r.camera?.supported &&
+// `camera.semantic`: the server offers this view for the robot, also to an operator on
+// another machine, who gets no camera picture (`camera.supported`).
+const semanticCameras = () => robots.filter(r => r.camera?.semantic &&
   (focus ? r.id === focus : !muted.has(r.id)));
+// Pause between two requests for one robot. Each one runs the network on the processor of
+// the server; from another machine the answer also crosses the robot's WiFi.
+const SEMANTIC_PAUSE_MS = 700, SEMANTIC_PAUSE_REMOTE_MS = 2500;
 let semanticPanelKey = null;
 
 function updateSemanticPanel() {
@@ -751,14 +757,17 @@ function updateSemanticPanel() {
       figure.append(img);
     }
     const note = document.createElement('small');
-    note.textContent = robot.semanticNote || 'En attente du flux RGB…';
+    note.textContent = robot.semanticNote || 'En attente des images de la caméra…';
     figure.append(note);
     return figure;
   });
-  let fallback = 'Cette démo ne fournit pas de caméra RGB. Sélectionnez Isaac Sim.';
+  let fallback = 'Les démos n’ont pas de caméra. Choisissez la scène du robot.';
   if (scene === 'live') {
-    fallback = robots.some(r => r.camera?.supported) ? 'Sélectionnez un robot équipé d’une caméra RGB.'
-      : 'Caméras indisponibles. Une fois le pont Zenoh en ligne, rouvrez la scène Isaac Sim.';
+    fallback = 'Aucune caméra : « camera » manque au robot dans robots.json, '
+      + 'sa calibration est introuvable, ou le pont Zenoh n’est pas en ligne.';
+  }
+  if (scene === 'live' && robots.some(r => r.camera?.semantic)) {
+    fallback = 'Sélectionnez un robot équipé d’une caméra.';
   }
   $('semantic-masks').replaceChildren(...(figures.length ? figures : [fallback]));
   const legend = cameras.find(r => r.semantic)?.semantic.legend || [];
@@ -793,7 +802,11 @@ async function loadSemantic(robot) {
     if (info.mask) {
       robot.semantic = info;
       if (info.revision !== robot.semanticRevision) {
-        const data = new Float32Array(buffer.slice(offset));
+        // On another machine the cloud comes as 16-bit counts (server: viewer/light.py).
+        const rows = buffer.slice(offset);
+        let data;
+        if (info.packed) data = unpackCloud(rows, info.packed.origin, info.packed.step);
+        else data = new Float32Array(rows);
         const palette = info.legend.map(c => parseInt(c.color.slice(1), 16));
         const labels = new Uint8Array(data.length / 4);
         for (let i = 0; i < labels.length; i++) {
@@ -812,7 +825,8 @@ async function loadSemantic(robot) {
   } finally {
     clearTimeout(timeout);
     robot.semanticRequest = null;
-    robot.semanticNext = performance.now() + 700;
+    const pause = remote ? SEMANTIC_PAUSE_REMOTE_MS : SEMANTIC_PAUSE_MS;
+    robot.semanticNext = performance.now() + pause;
     updateSemanticPanel();
     requestDraw();
   }
@@ -999,13 +1013,36 @@ function refresh() {
 }
 
 // --- Data -----------------------------------------------------------------
+// A cloud packed for a viewer on the network (server: viewer/light.py): rows of four
+// 16-bit numbers, x, y, z counted in steps around an origin, then the class.
+// Returns the rows as floats (x, y, z in metres, class), as the full clouds are.
+function unpackCloud(buffer, origin, step) {
+  const packed = new Int16Array(buffer);
+  const data = new Float32Array(packed.length);
+  for (let i = 0; i < packed.length; i += 4) {
+    data[i] = origin[0] + packed[i] * step;
+    data[i + 1] = origin[1] + packed[i + 1] * step;
+    data[i + 2] = origin[2] + packed[i + 2] * step;
+    data[i + 3] = packed[i + 3];
+  }
+  return data;
+}
 async function loadCloud(robot, layer) {
   const response = await fetch(`/api/cloud/${encodeURIComponent(robot.id)}/${layer}`, {signal: AbortSignal.timeout(10000)});
   if (!response.ok) throw new Error('Nuage indisponible');
   const epoch = Number(response.headers.get('X-Epoch')), version = Number(response.headers.get('X-Version'));
   const buffer = await response.arrayBuffer();
-  if (epoch !== robot.epoch || version < (robot[layer + 'Version'] || 0) || buffer.byteLength % 16) return;
-  const data = new Float32Array(buffer);
+  const packed = response.headers.get('X-Packed') === 'int16';
+  const rowBytes = packed ? 8 : 16;
+  if (epoch !== robot.epoch || version < (robot[layer + 'Version'] || 0) || buffer.byteLength % rowBytes) return;
+  let data;
+  if (packed) {
+    const origin = response.headers.get('X-Origin').split(',').map(Number);
+    const step = Number(response.headers.get('X-Step'));
+    data = unpackCloud(buffer, origin, step);
+  } else {
+    data = new Float32Array(buffer);
+  }
   robot[layer + 'Data'] = data; robot[layer + 'Version'] = version;
   if (layer === 'map' && data.length) {
     // Height scale from the bulk of the map, ignoring the few extreme points.
@@ -1055,6 +1092,7 @@ async function poll() {
     const state = await response.json();
     mission = state.exploration || null;
     spectator = state.viewer?.local === false;
+    remote = state.viewer?.light === true;
     sceneList = state.scenes || [];
     if (scene !== null && state.scene !== scene) forget();     // other robots, another world: start clean
     if (state.scene !== scene) { scene = state.scene; mode = scene === 'demo' ? 'explore' : 'classes'; }
@@ -1083,7 +1121,9 @@ async function poll() {
     $('status').classList.toggle('live', live > 0);
     $('status').setAttribute('aria-label', connected ? `${live} robot${live > 1 ? 's' : ''} en direct` : 'Connexion interrompue');
     refresh();
-    setTimeout(poll, spectator ? 500 : 60);     // a spectator asks twice a second, not sixteen times
+    // Over the network the answers take 0.1 to 0.2 s each (WiFi of the Patrol): with this
+    // pause the page asks about four times a second. 500 ms before the clouds were packed.
+    setTimeout(poll, remote ? 100 : 60);
   }
 }
 

@@ -6,12 +6,13 @@ Trois choses : le serveur HTTP, le traitement de chaque robot, la page web.
 |---|---|
 | `server.py` | Sert la page et l'API, choisit la scène (robots en direct ou démo) |
 | `stream_worker.py` | `RobotWorker` : un par robot, du scan reçu à la carte publiée |
+| `light.py` | Nuages compactés pour une machine du réseau |
 | `web/index.html`, `web/style.css` | La page et sa mise en forme |
 | `web/app.js` | Caméra, dessin, robots, tâches, poste gardé et contacts, mini-carte, commandes |
 | `web/cloud_renderer.js` | Rendu WebGL des nuages et du relief, couleurs partagées |
 
 Lancement : `python3 -m viewer.server [fichier de configuration]`, depuis la racine
-(c'est ce que font `run_local.sh` et `start.sh`).
+(c'est ce que font `run_local.sh` et `start.sh`, et le service `optimus` du Patrol).
 
 ## Le serveur (`server.py`)
 
@@ -29,8 +30,9 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/scan` | Scan en direct : N × 4 float32 (x, y, z, classe) |
 | `GET /api/cloud/<id>/map` | Carte cumulée, même format |
 | `GET /api/cloud/<id>/elevation` | Carte d'élévation : N × 4 float32 (indice x, indice y, sol, sommet) |
-| `GET /api/cloud/<id>/rgb` | Points colorés par la caméra (option) |
-| `GET /api/camera/<id>` | Dernière image de la caméra, réduite (option) |
+| `GET /api/camera/<id>` | Image en direct de la caméra, réduite : octets rouge, vert, bleu (largeur dans `X-Width`). Machine du site seulement |
+| `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
+| `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe) |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "demo" \| "camp"}` |
@@ -38,13 +40,77 @@ nouvelle démarre.
 Classes des points : 0 indéterminé, 1 sol, 2 statique, 3 dynamique. Les en-têtes
 `X-Version` et `X-Epoch` disent à la page si ce qu'elle a est encore à jour.
 
-**Spectateurs.** Avec `"host": "0.0.0.0"`, toute machine du réseau voit le site.
-Seule celle qui le fait tourner commande (requête venue par la boucle locale, ou
-de sa propre adresse vers elle-même) : pour les autres, les `POST` sont refusés
-(403), les boutons de commande absents, les images de caméra jamais envoyées, et
-les données allégées pour ne pas saturer le réseau (`LIGHT_*` dans
-`stream_worker.py`) : un point sur trois dans le scan, une carte de 150 000 points
-au plus renouvelée toutes les 8 s, l'état demandé deux fois par seconde.
+**Qui commande.** Avec `"host": "0.0.0.0"`, toute machine du réseau voit le site.
+Commandent (Explorer, Arrêter, réinitialiser, changer de scène, et demander une
+inférence de la vue sémantique, qui occupe le processeur du site) :
+
+- la machine qui le fait tourner (requête venue par la boucle locale, ou de sa propre
+  adresse vers elle-même) ;
+- les adresses de la variable d'environnement `OPTIMUS_OPERATORS`, séparées par des
+  espaces : le PC de l'opérateur, quand le site tourne sur un calculateur du robot sans
+  écran. Vide (le défaut) : personne d'autre.
+
+Pour les autres, les `POST` sont refusés (403) et les boutons de commande absents. Le
+filtre porte sur l'adresse IP : c'est le réseau du robot qui est le périmètre, comme
+pour la console et la page du téléphone.
+
+**Données allégées.** Toute machine autre que celle du site, opérateur ou non, reçoit
+des données réduites pour ne pas saturer le WiFi (`LIGHT_*` dans `stream_worker.py`) :
+un point sur trois dans le scan, une carte de 150 000 points au plus renouvelée toutes
+les 3 s, une carte d'exploration sur deux, l'état redemandé 0,1 s après chaque réponse
+(environ quatre fois par seconde sur le WiFi du Patrol).
+
+Le scan et la carte lui arrivent compactés (`light.py`) : x, y, z en pas de 2 cm autour
+du milieu du nuage, sur 16 bits, puis gzip, que le navigateur défait seul ; la page
+refait des nombres flottants (`unpackCloud` dans `web/app.js`). Les autres données
+binaires passent par gzip aussi. Mesuré sur le Patrol le 2 décembre 2026 (WiFi de 3 à
+7 Mbit/s, partagé avec la manette et les caméras) : la carte passe de 1,75 Mo à 0,49 Mo,
+le scan de 136 ko à 33 ko. Avant, la carte mettait 5,4 s à arriver et n'était renouvelée
+que toutes les 8 s. Un client qui n'accepte pas gzip reçoit l'ancien format.
+
+### Visualisation sémantique
+
+Le réseau SegFormer-B0 (150 classes d'ADE20K, regroupées en dix : sol, herbe, arbre,
+plante, roche et relief, chemin et route, eau, construction, ciel, autre) classe
+l'image de la caméra du robot ; `perception/semantic.py` le fait tourner avec
+onnxruntime sur 2 threads du processeur, et `perception/camera.py` reporte les classes
+sur les points du lidar que la caméra voit. Sources :
+[modèle](https://huggingface.co/nvidia/segformer-b0-finetuned-ade-512-512),
+[poids ONNX](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512).
+
+- **À la demande.** Seules les requêtes `POST /api/semantic` de l'onglet ouvert lancent
+  une inférence, une image par requête. Changer d'onglet ou masquer la page arrête les
+  demandes ; un calcul déjà lancé finit. Le réseau est chargé à la première demande
+  (0,4 s de plus sur un PC). Les topics de la caméra ne sont écoutés qu'à ce moment-là, et
+  lâchés 15 s après la dernière demande : onglet fermé, la caméra ne coûte rien.
+- **Une inférence à la fois** dans tout le programme, quel que soit le nombre de pages
+  ouvertes ou de caméras : une seconde demande pour la même caméra reçoit aussitôt
+  « Prédiction en cours… », sans attendre. La page laisse 0,7 s entre deux demandes
+  (2,5 s depuis une autre machine).
+- **Du masque aux points.** Pour colorer un point il faut la calibration de la caméra
+  (`camera_info`), sa position par rapport au lidar (transformations du robot, ou fichier
+  `lidar_calibration`) et
+  une image à moins de 120 ms du scan. La distorsion de l'objectif est appliquée ; un
+  point hors du champ, ou trop au bord pour que le modèle de distorsion vaille, reste
+  sans classe. Si plusieurs retours tombent sur un pixel, le plus proche reçoit la
+  classe, et la carte garde l'observation la plus proche par voxel de 5 cm. Les scans
+  sont appariés aux images pendant 8 s après une demande, pas au-delà. L'export PLY
+  écrit la classe dans `classification`.
+- **Depuis une autre machine** (l'opérateur, quand le site tourne sur l'Orin) : le
+  masque arrive tel quel (un PNG de 128 × 128 à palette, quelques ko au plus), le
+  nuage classé
+  est réduit à 60 000 points au plus et compacté comme les autres (`packed` dans
+  l'en-tête, 16 bits par coordonnée), et toute la réponse passe par gzip. Sur un PC
+  avec un faux Patrol : 7 ko au lieu de 34 pour 2 000 points. L'image de la caméra et
+  la carte RGB ne sont pas servies à une autre machine (404) : une image brute pèse
+  0,7 Mo, trop pour le WiFi du robot.
+- **Quand cela ne marche pas**, l'onglet dit pourquoi sous le nom du robot : aucune
+  image reçue, `camera_info` sans calibration, onnxruntime, OpenCV ou le modèle
+  absent, image d'une autre taille que la calibration, image trop loin du scan dans le
+  temps, nuage dans un autre repère que celui de la calibration, aucun point dans le
+  champ. Une calibration
+  introuvable au démarrage laisse le robot sans caméra (message dans le journal du
+  service) et la carte lidar continue.
 
 ## Le traitement d'un robot (`stream_worker.py`)
 
@@ -60,8 +126,9 @@ compté, et finit traité, en erreur ou retenu.
 4. **Dans l'ordre d'acquisition**, `finish()` :
    - fait contrôler le scan par `consistency.Monitor` avant toute insertion ;
    - met à jour la carte native (dynamique, élévation, obstacles) ;
-   - colore le scan si la caméra est regardée ;
-   - met à jour le suivi des objets mobiles.
+   - met à jour le suivi des objets mobiles ;
+   - si une caméra est écoutée (vue sémantique ouverte), projette les points du scan
+     dans son image la plus proche en temps et garde cette paire pour l'inférence.
 5. **Publication** : le scan classé est disponible aussitôt ; la carte complète et
    la carte d'élévation sont recopiées par un second thread, une fois par seconde
    tant que la carte est petite. Cette copie tient le verrou dont chaque scan a
@@ -87,8 +154,9 @@ une modification.
   passés sont en rouge sombre.
 - **Modes.** *Classes* (sol, statique, dynamique), *Élévation* (relief coloré par
   l'altitude), *Exploration* (libre, obstacle, pente, frontière ; l'inconnu reste
-  noir), *RGB* (carte colorée par les caméras, si l'option est active), *Robots*
-  (une couleur par robot).
+  noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
+  *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
+  leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
 - **Caméra de la vue.** Elle suit la carte qui grandit tant qu'on ne l'a pas
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son

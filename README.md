@@ -10,7 +10,9 @@ autour d'un poste pour signaler qui s'en approche.
 - **Fusionner** : les cartes des robots dans un repère commun, contrôlées en
   continu pour qu'un changement de repère ne les dédouble pas.
 - **Explorer** : une carte de traversabilité partagée, des zones à découvrir
-  réparties entre les robots, des trajets et des commandes de vitesse.
+  réparties entre les robots, des trajets et des commandes de vitesse ; pour un robot
+  voiture (le Patrol), des trajets qui respectent son rayon de braquage, marche
+  arrière comprise.
 - **Diriger** : un clic sur un robot, un clic sur la carte, et il y va.
 - **Surveiller** : des rondes dans un rayon donné autour d'un poste ; les
   personnes vues par les robots deviennent des contacts, identifiés comme alliés
@@ -27,6 +29,7 @@ Machine prévue : Linux ARM64 (NVIDIA Jetson / Thor), Python 3.12, `g++`, NumPy.
 python3 tools/install_dependencies.py    # une fois : SciPy et Zenoh dans vendor/
 ./run_local.sh robots.demo.json          # démo 1, le quartier, sans robot : http://localhost:8091
 ./run_local.sh robots.camp.json          # démo 2, le bivouac en forêt
+./run_local.sh robots.demo.car.json      # démo 1 avec des robots voiture (Hybrid A*, marche arrière)
 ./run_local.sh                           # les robots de robots.json : http://localhost:8090
 PORT=8091 ./run_local.sh                 # idem sur un autre port
 ./start.sh                               # dans le conteneur ROS 2, pour les robots reçus par ROS
@@ -53,7 +56,8 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [docs/](docs/) | Rapport de stage et documents historiques | [docs/README.md](docs/README.md) |
 
 À la racine : `robots.json` (les robots en direct), `robots.demo.json` (démo 1, le
-quartier), `robots.camp.json` (démo 2, le bivouac), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
+quartier), `robots.demo.car.json` (la démo 1 avec des robots voiture),
+`robots.camp.json` (démo 2, le bivouac), `robots.patrol.json` (le Patrol), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
 dépendances de `vendor/`).
 
 ## Comment ça marche
@@ -107,7 +111,14 @@ Par robot, l'essentiel :
 | `frame`, `base_frame` | repère de la carte et repère du robot |
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
-| `camera` | active la caméra à la demande (activée pour Scout et Husky dans Isaac Sim) |
+| `base_to_centre_m` | distance du repère du robot au milieu du robot, vers l'avant (0,325 : le `base_link` du Patrol est au sol sous l'essieu arrière ; la carte et l'exploration placent un robot par son milieu) |
+| `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (1,0 : le lidar du Patrol voit le robot lui-même ; même limite que son odométrie, `rko_lio.yaml`) |
+| `deskew`, `point_time_field`, `point_time_unit_s` | chaque point du tour de lidar placé avec la pose qu'avait le capteur à son instant, au lieu de la pose à la date du scan. Un tour dure 0,1 s : à 0,4 m/s en braquant, un mur à 5 m se décalait de 15 cm d'un bout du tour à l'autre, et un objet fixe passait pour mobile. L'heure de chaque point vient du champ `point_time_field` du nuage (`time`, en secondes : Velodyne ; un Ouster : `t`, en nanosecondes, `point_time_unit_s` 1e-9). Nuage daté à la fin du tour (Velodyne) ou à son début (Ouster : chaque scan attend alors la pose de la fin de son tour). Sans `deskew`, rien ne change. 2 ms par tour sur un PC |
+| `sensor_height_m` | hauteur du lidar au-dessus du sol (0,74) : le sol sous le robot est connu, il n'est plus deviné dans le scan. Sans ce réglage il est deviné, ce qui suppose un lidar qui voit le sol tout près ; celui du Patrol ne le voit pas à moins de 2,8 m |
+| `ground_max_rise_deg`, `ground_rise_margin_m` | robot sur un sol construit (hall, parking) : n'est « sol » que ce qui reste à moins de `ground_rise_margin_m` (0,06 m) du plan sous le robot, plus ce qu'une inclinaison de `ground_max_rise_deg` (0,5°) ajoute avec la distance. Sans ces réglages, un objet vu là où le lidar ne voit pas le sol (avant 2,8 m, entre deux nappes, au-delà de 14 m) est pris pour une butte, et la carte se couvre de fausses pentes. Le prix : une rampe plus raide que cette inclinaison devient un obstacle ; sur un site à rampes ou en terrain naturel, monter `ground_max_rise_deg` ou retirer les deux réglages |
+| `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
+| `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
+| `camera` | active la caméra à la demande. Robot Zenoh : `true` (Scout et Husky dans Isaac Sim). Robot ROS : `{"image_topic", "info_topic", "lidar_calibration", "image_delay_s"}` (le Patrol, voir [sources/README.md](sources/README.md)) |
 | `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
@@ -159,6 +170,107 @@ python3 -m unittest discover -s tests -t .     # tout (environ une minute)
 python3 -m unittest tests.test_explore         # une seule partie
 ```
 
+## Le Patrol (AgileX Hunter 2.0, ROS 2)
+
+Le robot voiture du hackathon Adopt AI, réglé dans `robots.patrol.json`. Il tourne dans le service Docker `optimus` du dépôt du Patrol (`ros2_ws/tools/optimus` en est une copie) ; ce qui suit renvoie à ce dépôt. Sans robot, `robots.demo.car.json` fait explorer le quartier de la démo 1 par trois robots voiture.
+
+Optimus tourne dans le conteneur `optimus` de `ros2_ws/docker/robot/compose.yaml`, sur
+le second Orin (192.168.13.22). Le calculateur du robot (192.168.13.21) garde les
+capteurs, le châssis et l'odométrie, et son processeur n'est pas chargé davantage.
+
+```
+  Orin du robot (.21)                         second Orin (.22)
+  lidar ── velodyne_packets ────────────────► bev_lidar ── bev/velodyne_points ─┐
+  odometry (RKO-LIO) ── tf odom→base_link ──────────────────────────────────────┤
+  chassis ◄── twist_mux ◄── nav_vel (priorité 10) ◄──────────────── optimus ◄──┘
+                 ▲ manette (100), téléphone (90)                        │
+                                                    site http://192.168.13.22:8090
+```
+
+Réglages dans `docker/robot/.env` du second Orin :
+
+```
+PATROL_SERVICES="bev_lidar optimus"
+OPTIMUS_CLOUD=bev/velodyne_points       # le nuage reconstruit par bev_lidar
+OPTIMUS_OPERATORS=192.168.14.55         # qui peut cliquer Explorer ; vide : personne
+```
+
+puis `scripts/orin_up.sh` sur cet Orin (ou `scripts/deploy_orin.sh` depuis le PC).
+Le site : `http://192.168.13.22:8090` (port `OPTIMUS_PORT`).
+
+**Vue sémantique.** Elle lit la caméra Axis avant (`axis_81`), que le second Orin
+reçoit par le service `bev_cameras` ; deux lignes changent dans son `docker/robot/.env` :
+
+```
+PATROL_SERVICES="bev_lidar bev_cameras optimus"
+OPTIMUS_CAMERAS=bev/cameras             # les images de bev_cameras ; défaut : cameras
+```
+
+Lus alors : `bev/cameras/axis_81/image_raw/compressed` (JPEG 1280 × 720) et
+`bev/cameras/axis_81/camera_info` (focale, centre et distorsion, tirés de
+`config/calibration/axis_81_1280x720.yaml`). La position de la caméra par rapport au
+lidar n'est pas dans `tf` : elle vient de `config/calibration/axis_81_lidar.yaml`
+(8 poses de mire, écart de 5 mm). Les topics ne sont écoutés que pendant qu'un
+opérateur a l'onglet ouvert, et 15 s après. Sans `bev_cameras`, l'onglet reste sur
+« En attente des images de la caméra… » et la carte continue comme avant.
+
+Le réseau (SegFormer-B0, 4,4 Mo) et onnxruntime ne se téléchargent pas sur l'Orin, qui
+n'a pas internet : `scripts/fetch_optimus_semantic.sh` les rapporte une fois sur le PC
+(`docker/robot/wheels/`, `tools/optimus/downloads/`, hors de git), et `deploy_orin.sh`
+refuse de partir sans eux.
+
+**Avant de cliquer Explorer, ou d'envoyer le robot à un point de la carte** (un clic
+sur le robot, puis un clic sur la carte : c'est un ordre de mouvement au même titre
+qu'Explorer) — le robot roule seul :
+
+- arrêt d'urgence matériel en main, zone dégagée, frein de parc desserré ;
+- la manette et la page du téléphone gardent la priorité : gâchette tenue, la manette
+  reprend la main aussitôt ; **Arrêter** ou Échap sur le site arrête l'exploration
+  comme un ordre donné à la main ;
+- vitesse : `speed_mps` dans `robots.patrol.json` (0,4 m/s), rayon exploré : `radius_m` (30 m
+  autour du point de départ) ;
+- sans `"odometry"` sur le calculateur du robot, il n'y a pas de pose : le site reste
+  sur « En attente du LiDAR » et rien ne bouge.
+
+Jamais en même temps que le service `navigation` : les deux publieraient `nav_vel`.
+
+Ce qui a été vu sur le vrai robot :
+
+- Le robot voiture a surtout roulé en simulation (démo, et un faux Patrol sur ROS). Sur
+  le vrai robot (2 décembre 2026) : un premier clic sur « Explorer », 0,4 m parcourus,
+  puis l'arrêt à cause des fausses pentes corrigées depuis (voir plus bas). L'ordre à
+  la main (`goto`) n'a pas encore été essayé sur le vrai robot.
+- La vue sémantique n'a pas encore tourné sur le Patrol : essayée sur un PC avec un
+  faux robot (images de synthèse, vraies calibrations). Restent à voir sur le robot :
+  le temps d'une inférence sur l'Orin (0,15 s sur le PC), le décalage entre la date
+  des images et celle des scans (`image_delay_s`), et si les classes tombent bien sur
+  les bons points. Le réseau a appris sur des photos de scènes d'intérieur et
+  d'extérieur (ADE20K), pas sur les images de ce robot. Caméra avant seulement : la
+  calibration de la caméra arrière avec le lidar ne repose que sur 2 poses de mire.
+- Les résultats chiffrés de la perception viennent de scènes simulées à 32 nappes. Sur
+  le vrai VLP-16 (2 décembre 2026, robot dans un hall) : la carte suit le lidar à 9,9 Hz,
+  67 ms par scan sur le second Orin (sol 42 ms, carte 25 ms), un cœur sur huit.
+- Corrigé le 2 décembre 2026 : le lidar, à 0,74 m, ne voit le sol qu'à partir de 2,8 m,
+  puis une nappe sur deux mètres environ, et plus rien au-delà de 14 m. Ce que ses
+  nappes touchaient ailleurs (un carton, des jambes, un mur lointain) était pris pour
+  une butte : la moitié des points « sol » étaient faux (1 300 à 1 750 par scan), et la
+  carte d'exploration se couvrait de fausses pentes (287 cellules « Pente » à moins de
+  10 m du robot sur la vraie carte). Avec `ground_max_rise_deg`, `ground_rise_margin_m`
+  et `ground_floor_band_m` (tableau des réglages) : 25 à 28 faux points par scan, 99 %
+  du vrai sol reconnu, aucune cellule « Pente » sur le sol plat du hall. Le prix : une
+  rampe de plus de 0,5° est un obstacle pour ce robot.
+- Vu sur ces données réelles, non corrigé :
+  - un sol brillant renvoie des points sous le sol (le reflet des murs) ; ils ne sont
+    plus classés sol, mais restent dans la carte ;
+  - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demande une
+    allée de 1,4 m : le robot (0,75 m de large) refuse des passages où il tiendrait, par
+    exemple entre un autre robot garé et le garde-corps vitré du hall ;
+  - les retours à moins de 1 m du lidar sont ignorés (`min_range_m`, le corps du robot) :
+    rien n'est vu à moins de 0,25 m devant le pare-chocs, de 0,8 m derrière, de 0,6 m sur
+    les côtés ; et un objet plus bas que 0,74 m − 0,27 × sa distance au lidar passe sous
+    la nappe la plus basse (0,47 m à 1 m, 0,2 m à 2 m) ;
+  - les personnes qui passent laissent une trace « dynamique » dans la carte, et comptent
+    comme obstacles tant qu'elles sont là.
 ## Limites connues
 
 - Pas de fermeture de boucle : une odométrie qui dérive lentement déforme la carte

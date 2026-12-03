@@ -18,11 +18,15 @@ With `"drive": true` the robot obeys velocity commands (unicycle model, stopped
 by walls and trunks), so that the exploration can be tried end to end:
 `"start": [x, y, heading in degrees]` places it. Otherwise it follows a fixed
 back-and-forth path.
+
+With `"steering": "ackermann"` as well, the robot moves like the Patrol (`car_motion`):
+it cannot turn on the spot, and the exploration has to drive it like a car.
 """
 import math
 import threading
 import time
 import numpy as np
+from exploration.car_planner import arc_end
 from sources.base import Scan
 from sources import synthetic_lidar as L
 
@@ -214,6 +218,28 @@ def world(name='campus'):
     return WORLDS[name]
 
 
+CAR_TURN_RADIUS_M = 1.6        # default full lock of a simulated car-like robot
+CAR_AXLE_TO_CENTRE_M = 0.325   # default distance from its rear axle to its middle
+
+
+def car_motion(state, linear, angular, dt, turn_radius_m, axle_to_centre_m):
+    """New (x, y, heading) of the middle of a car-like robot after `dt` seconds of a
+    velocity command, as the Patrol's chassis driver applies it: the yaw rate asked for
+    becomes a steering angle, limited to the full lock, and without speed nothing turns."""
+    x, y, heading = state
+    if linear == 0.0:
+        return x, y, heading
+    full_lock = 1.0 / turn_radius_m
+    curvature = angular / linear
+    curvature = max(-full_lock, min(full_lock, curvature))
+    axle_x = x - axle_to_centre_m * math.cos(heading)
+    axle_y = y - axle_to_centre_m * math.sin(heading)
+    axle_x, axle_y, heading = arc_end(axle_x, axle_y, heading, curvature, linear * dt)
+    new_x = axle_x + axle_to_centre_m * math.cos(heading)
+    new_y = axle_y + axle_to_centre_m * math.sin(heading)
+    return new_x, new_y, heading
+
+
 class DemoSource:
     def __init__(self, config, worker):
         self.config, self.worker, self.rate = config, worker, float(config.get('rate_hz', 5.0))
@@ -223,6 +249,7 @@ class DemoSource:
         self.lock = threading.Lock()
         self.running = True
         self.can_command = bool(config.get('drive'))
+        self.car = config.get('steering') == 'ackermann'
         x, y, heading = config.get('start', [0.0, 0.0, 0.0])
         self.state = [float(x), float(y), math.radians(heading)]
         self.twist, self.twist_at = (0.0, 0.0), 0.0
@@ -266,13 +293,21 @@ class DemoSource:
         return False
 
     def integrate(self, dt=0.05):
-        """Unicycle model; a command older than half a second is dropped (watchdog)."""
+        """Unicycle model, or a car's (`car_motion`); a command older than half a second
+        is dropped (watchdog)."""
+        turn_radius = self.config.get('turn_radius_m', CAR_TURN_RADIUS_M)
+        turn_radius = self.config.get('full_lock_radius_m', turn_radius)
+        axle_to_centre = self.config.get('axle_to_centre_m', CAR_AXLE_TO_CENTRE_M)
         while self.running:
             with self.lock:
                 linear, angular = self.twist if time.monotonic()-self.twist_at < 0.5 else (0.0, 0.0)
                 x, y, heading = self.state
-                heading += angular*dt
-                nx, ny = x+linear*math.cos(heading)*dt, y+linear*math.sin(heading)*dt
+                if self.car:
+                    nx, ny, heading = car_motion((x, y, heading), linear, angular, dt,
+                                                 turn_radius, axle_to_centre)
+                else:
+                    heading += angular*dt
+                    nx, ny = x+linear*math.cos(heading)*dt, y+linear*math.sin(heading)*dt
                 # Blocked by what it would run into; free to leave if something came onto it.
                 if self.collides(nx, ny) and not self.collides(x, y):
                     nx, ny = x, y

@@ -4,6 +4,8 @@
 # ./start.sh instead.
 #   ./run_local.sh                      robots.json, on its port
 #   ./run_local.sh robots.demo.json     the demo
+#   ./run_local.sh robots.demo.car.json the demo with car-like robots (Hybrid A*, reverse)
+#   ./run_local.sh robots.camp.json     demo 2: rounds around a tent in a forest
 #   PORT=8091 ./run_local.sh            another port
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"

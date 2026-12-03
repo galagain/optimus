@@ -1,0 +1,55 @@
+{
+  "host": "0.0.0.0",
+  "port": 8090,
+  "label": "Patrol",
+  "title": "Le Patrol en direct (ROS 2 : nuage du VLP-16, odométrie RKO-LIO)",
+  "ground_workers": 2,
+  "robots": [
+    {
+      "id": "patrol",
+      "name": "Patrol · VLP-16",
+      "color": "#65e5c4",
+      "topic": "velodyne_points",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "base_to_centre_m": 0.325,
+      "min_range_m": 1.0,
+      "deskew": true,
+      "sensor_height_m": 0.74,
+      "ground_max_rise_deg": 0.5,
+      "ground_rise_margin_m": 0.06,
+      "ground_floor_band_m": 0.15,
+      "aligned": true,
+      "alignment": [0, 0, 0],
+      "cmd_vel_topic": "nav_vel",
+      "camera": {
+        "image_topic": "cameras/axis_81/image_raw/compressed",
+        "info_topic": "cameras/axis_81/camera_info",
+        "lidar_calibration": "axis_81_lidar.yaml",
+        "image_delay_s": 0.0
+      },
+      "explore": true,
+      "steering": "ackermann",
+      "turn_radius_m": 1.6,
+      "full_lock_radius_m": 1.35,
+      "axle_to_centre_m": 0.325,
+      "body_circles_m": [0.0, 0.325, 0.65],
+      "reverse_speed_mps": 0.25,
+      "dynamic_ratio": 0.25,
+      "cache_radius_m": 30,
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "map_points_max": 600000
+    }
+  ],
+  "exploration": {
+    "speed_mps": 0.4,
+    "radius_m": 30,
+    "robot_radius_m": 0.65,
+    "body_radius_m": 0.45,
+    "safety_m": 0.25,
+    "blind_radius_m": 3.0
+  }
+}

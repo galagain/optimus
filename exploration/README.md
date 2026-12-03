@@ -3,6 +3,8 @@
 | Fichier | Rôle |
 |---|---|
 | `explore.py` | Carte de traversabilité, zones, répartition, trajets, conduite |
+| `car_planner.py` | Trajets d'un robot voiture : rayon de braquage, marche arrière (Hybrid A*) |
+| `car.py` | Conduite d'un robot voiture le long de ces trajets |
 | `deadman.py` | Homme mort : arrête les robots si le programme meurt en conduisant |
 
 Un `Explorer` pour toute la flotte, avec deux boucles : la **planification** (une
@@ -81,6 +83,15 @@ pas), `start` (toute la flotte explore) ou `stop`. S'il ne s'en rapproche plus
 pendant `patience_s`, il s'arrête là où il est. Un ordre vaut que la flotte
 explore ou non, et se planifie tout de suite, sans attendre le cycle suivant.
 
+Un robot voiture y va par un trajet de `car_planner.py`, comme vers une zone (§ 4) :
+le trajet finit à 0,5 m de la cellule visée, la tolérance de ce planificateur. Une
+différence : il est recalculé dès que la cellule visée change (pour une zone, quand
+elle a bougé de plus de 1 m). Il est arrivé quand il est à `goto_tolerance_m` + 0,15 m
+de la cellule, ou quand il a parcouru ce trajet jusqu'au bout : une voiture ne peut
+pas se décaler de côté pour gagner les derniers centimètres. Si aucune manœuvre n'y
+mène sur la carte du moment, il attend (« Aucune manœuvre possible ») que la carte
+s'ouvre, jusqu'à `patience_s`.
+
 ## 3. Trajet et conduite
 
 - **Trajet** : Dijkstra sur la carte de coût depuis la cellule du robot (les autres
@@ -100,7 +111,74 @@ Le robot s'arrête de lui-même quand :
 - il n'avance plus, ou ne pivote plus, malgré la commande : il recule et marque
   l'endroit.
 
-## 4. Sécurité
+## 4. Robots voiture (`"steering": "ackermann"`) : le Patrol
+
+Le trajet et la conduite du § 3 supposent un robot qui pivote sur place. Le Patrol
+(AgileX Hunter 2.0) ne le peut pas, et son pilote de châssis lit une vitesse de lacet
+sans vitesse d'avance comme un angle de braquage à l'arrêt : les roues tourneraient et
+le robot ne bougerait jamais. Pour un robot marqué `"steering": "ackermann"`, les zones
+et la carte restent les mêmes ; le trajet et la conduite changent.
+
+**Trajet** (`car_planner.py`). Une recherche Hybrid A* sur la carte de coût : l'état est
+la pose de l'essieu arrière (x, y, cap), et depuis une pose le robot peut parcourir un
+arc de 0,5 m, en avant ou en arrière, tout droit ou braqué à fond d'un côté
+(`turn_radius_m`). Reculer coûte 2,5 fois plus cher qu'avancer et chaque changement de
+sens vaut 3 m : le robot ne recule que quand c'est la sortie. Le guide de la recherche
+est la distance de chaque cellule à l'objectif, obstacles compris (le Dijkstra natif,
+lancé depuis l'objectif) : elle suit donc le trajet de la grille là où une voiture
+passe, et ne cherche que là où il faut manœuvrer. Le corps du robot est vérifié comme
+ailleurs : un cercle autour de son milieu, `axle_to_centre_m` devant l'essieu.
+
+- Un trajet est gardé tant qu'il mène à l'objectif sur du terrain libre ; il n'est
+  recalculé que si l'objectif bouge de plus d'un mètre, si un obstacle apparaît dessus
+  ou si le robot s'en écarte. Sans cela le plan changerait à chaque seconde.
+- Un robot arrêté trop près d'un obstacle peut repartir : les cellules à moins de
+  1,5 m de lui, seulement « trop proches » d'un obstacle, lui sont ouvertes à coût fort.
+- Aucune manœuvre trouvée (15 000 poses essayées au plus, environ 1 s sur un Orin) : la
+  zone est abandonnée, comme une zone qu'on n'arrive pas à approcher.
+
+**Conduite** (`car.py`). Le trajet est une suite d'arcs, chacun avec son sens de
+marche. Le robot suit l'arc sur lequel il se trouve : la courbure de l'arc, corrigée
+par l'écart latéral de l'essieu arrière et par l'écart de cap. La commande est toujours
+(vitesse, vitesse × courbure), jamais une rotation à l'arrêt. Au bout d'une branche il
+s'arrête une demi-seconde, puis repart dans l'autre sens. Viser un point devant
+(poursuite pure) ne suffit pas ici : dans un demi-tour en trois temps les branches font
+un mètre, et c'est le cap au bout de chacune qui compte.
+
+Les arrêts du § 3 valent aussi, avec deux différences :
+
+- ce qui gêne est cherché dans le sens de la marche, donc derrière le robot quand il
+  recule ;
+- un robot coincé ne recule pas à l'aveugle : l'endroit est marqué, son trajet
+  abandonné, et le suivant part d'où il est, en arrière si c'est la sortie.
+
+Réglages, sur le robot dans `robots.json` :
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `steering` | (aucun) | `"ackermann"` : robot voiture |
+| `turn_radius_m` | 1,6 | rayon de braquage des trajets, au centre de l'essieu arrière |
+| `full_lock_radius_m` | `turn_radius_m` | le plus petit rayon que fait le châssis (1,31 m pour le Hunter 2.0) : la marge entre les deux sert aux corrections |
+| `axle_to_centre_m` | 0,325 | distance de l'essieu arrière au milieu du robot. La pose que reçoit l'exploration est celle du milieu : sur le Patrol, dont le `base_link` est sous l'essieu arrière, `base_to_centre_m` fait le décalage à l'entrée |
+| `reverse_speed_mps` | 0,25 | vitesse en marche arrière |
+| `body_circles_m` | un cercle, au milieu | centres des cercles qui couvrent le corps, en mètres devant l'essieu arrière (Patrol : 0, 0,325 et 0,65). Chaque pose d'un trajet doit avoir tous ses cercles sur des cellules libres |
+
+`body_radius_m` (réglage de `exploration`, 0,45 pour le Patrol) est le rayon de ces
+cercles : la carte tient alors les obstacles à `body_radius_m` + `safety_m` (0,70 m) au
+lieu de `robot_radius_m` + `safety_m` (0,90 m). Un seul cercle autour du milieu d'un robot
+long de 0,98 m et large de 0,745 m demande 0,9 m de chaque côté : dans l'allée de 2 m où le
+Patrol se trouvait le 2 décembre 2026, aucune zone à explorer n'était atteignable (4 m² de
+terrain libre autour de lui) ; avec 0,70 m, 15 m² et les deux bouts de l'allée. Trois
+cercles de 0,45 m couvrent le châssis (vérifié par un test). `robot_radius_m` garde ses
+autres usages : terrain parcouru, couloir surveillé devant le robot, distance entre robots.
+Réglage de robots voiture seulement : un robot qui tourne sur place suit le plus court
+chemin de la grille, pensé pour un seul cercle.
+
+Limites connues : le corps est un cercle, pas un rectangle ; les trajets sont faits
+d'arcs à braquage nul ou maximal, sans transition (à 0,4 m/s le braquage a le temps de
+suivre) ; rien n'a encore roulé sur le vrai robot.
+
+## 5. Sécurité
 
 - Aucun mouvement sans `"explore": true` et un robot commandable, ni avant
   `start()` (bouton Explorer) ou `goto()` (un point donné à la main, pour ce robot
@@ -112,7 +190,10 @@ Le robot s'arrête de lui-même quand :
 - **Le simulateur garde la dernière commande reçue** (mesuré : le robot continue de
   rouler quand on cesse d'émettre). `deadman.py` tourne dans un processus séparé,
   nourri par la boucle de conduite : si elle se tait plus de 1,5 s ou si le
-  programme meurt pendant qu'il conduit, il envoie des vitesses nulles.
+  programme meurt pendant qu'il conduit, il envoie des vitesses nulles aux robots
+  commandés par Zenoh.
+- **Le Patrol** (ROS) : si le programme meurt en conduisant, `nav_vel` se tait,
+  twist_mux lâche l'entrée après 0,5 s et le châssis s'arrête.
 - `radius_m` borne l'exploration et les rondes autour du point de départ, ou de
   `origin` s'il est donné. Il ne borne pas un ordre donné à la main : c'est
   l'opérateur qui choisit le point, et le robot ne roule de toute façon que sur du
@@ -122,7 +203,7 @@ Le robot s'arrête de lui-même quand :
 
 | Clé | Défaut | Rôle |
 |---|---|---|
-| `speed_mps`, `turn_rps` | 0,8 ; 0,8 | vitesse d'avance et de lacet maximales |
+| `speed_mps`, `turn_rps` | 0,8 ; 0,8 | vitesse d'avance et de lacet maximales (`turn_rps` : robots qui pivotent seulement) |
 | `radius_m` | 60 | rayon maximal autour du départ |
 | `origin` | départ du premier robot | centre de ce rayon, `[x, y]` |
 | `patrol` | non | rondes une fois l'exploration finie |
@@ -142,6 +223,20 @@ commentés dans `DEFAULTS`, en tête de `explore.py`.
 
 ## Ce qui a été observé
 
+Avant les robots voiture :
+
 - Démo (`campus`, trois robots) : environ 4 100 m² explorés en deux minutes et demie.
 - Simulation Isaac (deux robots) : l'enclos exploré à environ 1 200 m², chacun de
   son côté, cartes cohérentes entre elles.
+
+Robots voiture, tout en simulation, le 2 décembre 2026 :
+
+- `robots.demo.car.json` (`campus`, trois robots voiture à 0,5 m/s) : les 4 200 m² explorés en
+  4 min 20 s, sans robot coincé ni zone abandonnée faute de manœuvre. 181 recherches de
+  trajet, 6 ms en général et 350 ms au pire sur un PC, 4 trajets avec une marche arrière.
+- Un robot voiture seul dans la cour (`yard`) : 1 130 m² en 2 min 40 s.
+- Un faux Patrol sur ROS (nuage 16 nappes d'un lidar monté à l'envers, `tf`, commandes
+  reçues sur `nav_vel`, modèle du Hunter) : 45 m parcourus en 2 min 30 s, une marche
+  arrière, jamais hors trajet.
+- Avec les robots d'origine (qui pivotent, 1,2 m/s), la démo 1 explorait environ
+  4 100 m² en deux minutes et demie.
