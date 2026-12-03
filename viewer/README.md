@@ -34,7 +34,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
-| `GET /api/passages` | Passages récents par robot dans le repère de sa carte. Le JSON fournit la scène, la taille de case, la demi-vie et, pour chaque robot, son époque et ses cases `[indice x, indice y, hauteur en m, score]`. |
+| `GET /api/heatmap` | Sol mesuré par le LiDAR de chaque robot dans les 15 dernières secondes, dans le repère de sa carte. Le JSON fournit la scène, la taille de case, la demi-vie et, pour chaque robot, son époque, ses cases `[indice x, indice y, hauteur en m, secondes depuis la dernière mesure]` et son champ théorique `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`). Les cases ne sont tenues à jour que tant qu'une page les demande |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
@@ -189,15 +189,20 @@ une modification.
   noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
   *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
   leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
-- **Passages.** Le bouton *Passages* colore le sol sous les robots visibles.
-  Chaque entrée observée dans une case de 50 cm ajoute un passage. Un arrêt
-  laisse la trace pâlir. Un retour ou un deuxième robot au même endroit
-  renforce la couleur du turquoise vers l’ambre. Le score diminue de moitié
-  toutes les 30 secondes de temps réel. Seules les cases visitées au cours des
-  quatre dernières minutes sont affichées. Le serveur garde ces visites en
-  mémoire pour les spectateurs qui ouvrent la vue en cours de route.
-  Un recalage complet ou une réinitialisation de la carte d'un robot efface
-  les traces de ce robot. Un changement de scène repart avec une carte vierge.
+- **Heat map.** Le bouton *Heat map* allume le sol que le LiDAR de chaque robot
+  visible **mesure à l'instant** : chaque case de 25 cm où un scan a trouvé du sol
+  s'allume, puis sa luminosité baisse de moitié toutes les 3 secondes (« mesure
+  récente » claire, « mesure ancienne » sombre) ; au bout de 15 s elle est oubliée.
+  Les deux cercles en pointillé bornent le **champ théorique** : là où le LiDAR
+  pourrait mesurer le sol s'il était plat et dégagé, entre l'endroit où son anneau le
+  plus bas touche le sol (`sensor_height_m` et `lowest_ring_deg` du robot ; 2,76 m
+  pour le Patrol) et la portée de sa carte (`cache_radius_m`). Ce qui reste noir dans
+  cet anneau est ce que le robot ne voit pas : caché par un obstacle, un sol qui ne
+  renvoie rien, ou pas de sol du tout. Le serveur ne tient ces cases à jour que tant
+  qu'une page les demande (un scan en touche un millier) ; un recalage ou une
+  réinitialisation de la carte d'un robot efface les siennes. Elle remplace la vue
+  *Passages* (les cases où les robots étaient passés), d'après la maquette « Empreinte
+  de perception au sol » (3 déc. 2026).
 - **Caméra de la vue.** Elle suit la carte qui grandit tant qu'on ne l'a pas
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son

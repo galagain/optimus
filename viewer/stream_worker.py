@@ -17,7 +17,7 @@ from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
 from viewer.light import pack_cloud
-from viewer.passages import Passages
+from viewer.heatmap import Heatmap, field
 
 
 # What a viewer elsewhere on the network receives, so that a few spectators on
@@ -234,7 +234,8 @@ class RobotWorker:
         self.pose = None
         self.trail = []
         self.trail_stamps = []   # sensor time at each point of the trail (exploration: trail_ages)
-        self.passages = Passages()
+        self.heatmap = Heatmap()
+        self.sensor = None       # where the sensor was at the last scan (map frame)
         self.error = 'En attente du LiDAR'
         self.completed_at = None
         self.scan_stamp = None   # sensor time of the last scan processed
@@ -374,7 +375,8 @@ class RobotWorker:
             with self.state_lock:
                 self.objects = []
                 self.trail = [[round(float(v), 2) for v in turn @ np.asarray(point)+shift] for point in self.trail]
-                self.passages = Passages()  # the grid was accumulated in the old frame
+                self.heatmap = Heatmap()    # the cells were measured in the old frame
+                self.sensor = None
                 if self.pose:
                     self.pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), self.pose)[3]
         self.note(text)
@@ -404,7 +406,8 @@ class RobotWorker:
                 self.pose = None
                 self.trail = []
                 self.trail_stamps = []
-                self.passages = Passages()
+                self.heatmap = Heatmap()
+                self.sensor = None
                 self.error = 'Réinitialisation de l’odométrie'
 
     def fail(self, counter, error):
@@ -500,7 +503,7 @@ class RobotWorker:
                 except Exception as error:      # odd image: the map does not depend on it
                     camera.problem = str(error)[:120]
             objects = self.tracker.step(points, labels, stamp, self.cache.ground_at, origin[:2])
-            passage_grid = self.passages
+            heatmap = self.heatmap
         packed = np.empty((len(points),4),dtype=np.float32)
         packed[:,:3] = points
         packed[:,3] = labels
@@ -513,9 +516,9 @@ class RobotWorker:
             self.scan_bytes = scan_bytes
             self.objects = objects
             self.pose = pose
-            if passage_grid is self.passages:  # no reanchor since this scan was placed
-                floor = ground_under_sensor(origin, self.config)
-                self.passages.enter(pose[0], pose[1], pose[2] if floor is None else floor, now)
+            if heatmap is self.heatmap:        # no reanchor since this scan was placed
+                heatmap.measure(points, ground, now)
+                self.sensor = [float(value) for value in origin]
             if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
                 self.trail = []      # the robot was moved: a new path starts here
                 self.trail_stamps = []
@@ -584,10 +587,13 @@ class RobotWorker:
                                       self.map_epoch, now)
         return light[:4]
 
-    def passage_snapshot(self):
+    def heat_snapshot(self):
+        """For the page's heat map: the ground cells its lidar measured lately, and
+        where it could measure the ground in theory (viewer/heatmap.py)."""
         with self.state_lock:
-            cells = self.passages.snapshot(time.monotonic()) if self.epoch == self.cache_epoch else []
-            return dict(epoch=self.epoch, cells=cells)
+            current = self.epoch == self.cache_epoch
+            cells = self.heatmap.snapshot(time.monotonic()) if current else []
+            return dict(epoch=self.epoch, cells=cells, field=field(self.config, self.sensor if current else None))
 
     def status(self, light=False):
         now = time.monotonic()
