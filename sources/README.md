@@ -65,7 +65,11 @@ le `tf_static` global, des nuages à environ 5 Hz. Elle tourne à 0,2 × le temp
 vitesse reçue**. Les vitesses de `robots.json` sont celles du robot dans la
 simulation : à l'écran il avance six fois moins vite (1,5 m/s demandé, 0,23 m/s
 vu), d'où des vitesses proches du maximum des robots (`"exploration"` : 1,5 m/s,
-1,8 rad/s). Sa configuration change parfois
+1,8 rad/s ; mesuré ce jour-là en exploration : 1,2 à 1,35 m/s réels pour le Scout,
+1,0 à 1,3 pour l'A2). Le Scout simulé a le gabarit `scout_2` sans ses passages
+étroits (`"pass_radius_m": null` dans son entrée) : leur conduite est plafonnée à
+0,25 m/s, soit 0,04 m/s à l'écran, et il y passait plus d'une minute d'affilée.
+Retirer cette ligne pour répéter les passages étroits en simulation. Sa configuration change parfois
 (adresse, noms de repères, topics routés) : en cas de robot muet, lister les topics
 du pont avant de chercher ailleurs — jamais avec un abonnement à `**`, qui tire
 aussi les images. Simulation ouverte mais à l'arrêt, ses clés restent déclarées et
