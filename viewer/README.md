@@ -18,8 +18,8 @@ Lancement : `python3 -m viewer.server [fichier de configuration]`, depuis la rac
 ## Le serveur (`server.py`)
 
 **Scènes.** Le serveur montre une scène à la fois : `live` (les robots de
-`robots.json`), `irl` (les robots physiques de `robots.irl.json`, conduits lentement et seulement sur ordre), `demo` (le quartier de `robots.demo.json`) ou `camp` (le bivouac
-de `robots.camp.json`). `POST /api/scene` passe de l'une à l'autre sans relancer : les robots que le programme conduisait sont
+`robots.json`), `irl` (les robots physiques de `robots.irl.json`, conduits lentement et seulement sur ordre), `demo` (le quartier de `robots.demo.json`), `camp` (le bivouac
+de `robots.camp.json`) ou `front` (zone alliée et zone non identifiée, `robots.front.json`). `POST /api/scene` passe de l'une à l'autre sans relancer : les robots que le programme conduisait sont
 arrêtés, les threads de l'ancienne scène terminés et ses cartes libérées, puis la
 nouvelle démarre.
 
@@ -35,9 +35,10 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
+| `GET /api/explore/importance` | Scènes à secteurs : importance du terrain encore à identifier, un octet par carré (255 : la priorité la plus haute), rangée après rangée depuis le sud. Origine, taille du carré, forme et version dans `exploration.sectors` de `/api/state`, avec les zones, leur avancement et la ligne de front |
 | `GET /api/passages` | Passages récents par robot dans le repère de sa carte. Le JSON fournit la scène, la taille de case, la demi-vie et, pour chaque robot, son époque et ses cases `[indice x, indice y, hauteur en m, score]`. |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
-| `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
+| `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp" \| "front"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
 | `GET /api/assistant/models` | Modèles auxquels la clé donne accès : `{chat, stt, tts}` |
 | `POST /api/assistant/settings` | `{key, chat_model, stt_model, tts_model, voice, speak}` ; la clé seulement depuis la machine du site |

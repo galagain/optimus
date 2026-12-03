@@ -66,6 +66,7 @@ from scipy import ndimage
 from exploration.deadman import Deadman
 from exploration import car
 from exploration.car_planner import FORWARD, REVERSE, CarMap, body_cost, plan_route
+from exploration.sectors import Sectors
 from perception import consistency
 from perception.native_backend import (COLUMN_FIELDS, LOCAL_FIELDS, LOCAL_HIT_FIELD,
                                        LOCAL_STANDING_FIELD, SLICE_AGE_FIELD, SLICE_EDGES_M,
@@ -115,6 +116,8 @@ DEFAULTS = dict(
     lookahead_s=0.8,         # ... and at least this long ahead at its speed: 2.4 m at 3 m/s, where
                              # 1.2 m is 0.4 s of travel and the robot swings from side to side
     giveway_min_height_m=0.0,  # moving objects lower than this do not make a robot wait
+    sectors=None,            # what is known, what is to identify and what matters most (sectors.py)
+    priority_m=25.0,         # metres of travel that one point of importance of a zone is worth
 )
 
 
@@ -641,7 +644,7 @@ def traversal(known, lethal, slope, body, config, cell):
 
 
 def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=(),
-              bodies=None):
+              bodies=None, sectors=None):
     """Traversability map from the robots' elevation columns.
 
     columns: list of arrays from SpatialCache.columns (x index, y index, ground, weight,
@@ -657,6 +660,8 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     memory: dict kept by the caller between two maps ('seen', 'inspected'): a cell
     once known never becomes a frontier again, whatever happens to its evidence.
     given_up: (x, y) of zones that did not open up; their surroundings count as inspected.
+    sectors: the areas of the mission (sectors.py): nothing is to be explored in those
+    that are known.
     bodies: the robot bodies to plan for (robot_body); by default the one of `config`.
     Each gets its own view in `grid.views` (body_key → cls, cost, free, frontier,
     obstacle, steep); grid.cls, cost, free, obstacle and steep are those of the first
@@ -735,7 +740,10 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     bumps = np.zeros(shape, dtype=bool)
     for x, y, radius in blocked:
         grid.stamp(bumps, x, y, radius)
-    worth, seen = unknown_worth(grid, robots, known | obstacle, memory, given_up, config)
+    settled = known | obstacle
+    if sectors is not None:
+        settled |= sectors.mask(grid)       # the team has been there: nothing to find out
+    worth, seen = unknown_worth(grid, robots, settled, memory, given_up, config)
     near_unknown = ndimage.binary_dilation(worth, structure=np.ones((3, 3), dtype=bool))
     if origin is not None:
         ii, jj = np.nonzero(near_unknown)
@@ -1285,6 +1293,9 @@ def assign(robots, zone_list, grid, config):
     for (r, z), (goal, travel, kept) in reachable.items():
         zone = zone_list[z]
         value = travel-config['gain_weight']*min(zone['gain'], math.pi*config['gain_radius_m']**2)
+        # What matters most first (sectors.py): a zone that would reveal important ground
+        # is worth a longer way.
+        value -= config.get('priority_m', 0.0)*zone.get('priority', 0.0)
         # Leave a zone to the robot that is closer to it: the robots share the ground
         # instead of following each other.
         rivals = [other[1] for (o, oz), other in reachable.items() if oz == z and o != r]
@@ -1356,6 +1367,7 @@ class Task:
         self.best = None          # (closest approach to the goal in metres, robot time it was reached)
         self.kind = 'explore'     # what the goal is: a zone to 'explore', a square of the 'patrol',
                                   # or the point it was told to 'goto'
+        self.toward = None        # the key area its zone leads to, by name (sectors.py)
         self.manual = None        # the order given by hand, if any: one dict per order (Explorer.goto)
         self.step = None          # a short move asked for by hand: turn by an angle, then advance (Explorer.step)
         self.command = (0.0, 0.0)
@@ -1386,6 +1398,7 @@ class Task:
             if status == 'moving' and self.remaining:
                 text = (f'Va au point · {self.remaining:.0f} m' if self.kind == 'goto'
                         else f'Ronde · point à {self.remaining:.0f} m' if self.kind == 'patrol'
+                        else f'Explore · {self.toward} à {self.remaining:.0f} m' if self.toward
                         else f'Explore · zone à {self.remaining:.0f} m')
             order, step = self.manual, self.step
             if step:
@@ -1393,7 +1406,8 @@ class Task:
                 text = TEXT[status] if status != 'step' else step['text']
             return dict(status=status, kind=self.kind, text=text, goal=self.goal, path=self.path,
                         remaining=round(self.remaining, 1), v=round(self.command[0], 2),
-                        w=round(self.command[1], 2), manual=order['target'] if order else None)
+                        w=round(self.command[1], 2), manual=order['target'] if order else None,
+                        toward=self.toward if status == 'moving' and self.kind == 'explore' and not order else None)
 
 
 class Explorer:
@@ -1410,6 +1424,10 @@ class Explorer:
         self.blocked = []     # (x, y, radius, expiry wall time or None)
         self.given_up = []    # (x, y) of zones that did not open up once reached
         self.memory = {}      # cells seen / inspected so far, kept from one map to the next
+        # The areas of the mission, if the scene has any, and the map the team already
+        # has of those it knows (asked from the robots' sources at the first plan).
+        self.sectors = Sectors(self.config['sectors']) if self.config.get('sectors') else None
+        self.prior = None
         self.sweep = None     # rounds: (centres of the squares, wall time each was last looked at)
         self.epochs = None    # the robots' map generations: a rebuilt map voids the memory
         self.checked_at = 0.0
@@ -1588,8 +1606,11 @@ class Explorer:
             self.origin, self.grid, self.shown, self.epochs, self.sweep = None, None, None, None, None
             self.map_bytes = b''
             self.map_version += 1
+            if self.sectors is not None:
+                self.sectors.reset()
             self.summary = dict(self.summary, explored_m2=0, zones=[], given_up=[], check=[],
-                                map_version=self.map_version)
+                                map_version=self.map_version,
+                                sectors=self.sectors.public() if self.sectors else None)
         return True
 
     def close(self):
@@ -1667,10 +1688,19 @@ class Explorer:
         for task in self.tasks.values():
             bodies[task.body_key] = task.body
         self.mark('columns')
-        grid = build_map(columns, cell, robots, config, self.origin, [b[:3] for b in self.blocked],
-                         self.memory, self.given_up, list(bodies.values()))
+        fused = columns
+        if self.sectors is not None:
+            if self.prior is None:
+                self.prior = self.survey(cell)
+            if len(self.prior):
+                fused = [self.prior]+columns      # first: whatever a robot sees now stands against it
+        grid = build_map(fused, cell, robots, config, self.origin, [b[:3] for b in self.blocked],
+                         self.memory, self.given_up, list(bodies.values()), self.sectors)
         if grid is None:
             return
+        if self.sectors is not None:
+            self.sectors.update(grid)
+            self.sectors.rate(grid, grid.zones)
         # A robot that still holds obstacle evidence where another has since seen
         # clear ground drops it: its map then shows what stood there as a trace.
         for worker, rows in zip(aligned, columns):
@@ -1804,6 +1834,7 @@ class Explorer:
             else:
                 path, length = route(grid, entry, goal, pose)
             task.kind = 'patrol' if patrol else 'explore'
+            task.toward = None if patrol else grid.zones[zone].get('toward')
             task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
             if not patrol:
                 zone_owner[zone] = task.id
@@ -2060,6 +2091,8 @@ class Explorer:
                        round(float(np.nan_to_num(grid.terrain[i, j])), 2)] for i, j in zip(zi[::step], zj[::step])]
             zone_list.append(dict(x=round(x, 2), y=round(y, 2), gain=round(zone['gain'], 1),
                                   robot=zone_owner.get(index), points=points))
+            if 'priority' in zone:
+                zone_list[-1].update(priority=round(zone['priority'], 2), toward=zone['toward'])
         # One map for each body: a robot is shown the ground as it can drive it.
         maps = {}
         for key, cls in getattr(grid, 'body_cls', {}).items():
@@ -2073,7 +2106,7 @@ class Explorer:
                 explored_m2=round(grid.explored_m2), zones=zone_list, cell=grid.cell,
                 local_radius_m=self.config['local_radius_m'],
                 map_version=self.map_version, given_up=[[round(x, 2), round(y, 2)] for x, y in given_up],
-                check=list(self.report))
+                check=list(self.report), sectors=self.sectors.public() if self.sectors else None)
 
     def status(self):
         with self.lock:
@@ -2083,11 +2116,27 @@ class Explorer:
         summary['plan_ms'] = self.plan_ms
         summary['plan_cpu_ms'] = self.plan_cpu_ms
         summary['plan_parts'] = self.plan_parts
+        summary['sectors'] = self.sectors.public() if self.sectors is not None else None
         # Something of ours may be moving: the fleet explores, or a robot is on its way to a point.
         orders = [task.manual for task in self.tasks.values()]
         summary['driving'] = (self.active or any(order and not order['held'] for order in orders)
                               or any(task.step for task in self.tasks.values()))
         return summary
+
+    def survey(self, cell):
+        """The map the team already has of the known areas: columns as a robot's
+        (SpatialCache.columns, 9 values), from the first source that can tell
+        (`survey`: a demo world knows its own ground). Empty without one: the known
+        areas are then only left out of the exploration."""
+        for worker in self.workers.values():
+            survey = getattr(getattr(worker, 'source', None), 'survey', None)
+            if survey is not None:
+                return np.asarray(survey(self.sectors.shapes(), cell), dtype=np.float32).reshape(-1, 9)
+        return np.zeros((0, 9), dtype=np.float32)
+
+    def importance(self):
+        """(importance of the ground still to identify as bytes, version): sectors.py."""
+        return self.sectors.raster() if self.sectors is not None else (b'', 0)
 
     def binary(self, robot=None):
         """(map rows, version): those of the body of `robot`, or of the first body."""
