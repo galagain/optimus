@@ -1002,6 +1002,9 @@ class Explorer:
         self.map_bytes, self.map_version = b'', 0
         self.body_maps = {}        # body_key -> map rows of that body (publish)
         self.plan_ms = None        # how long the last planning cycle took
+        self.plan_cpu_ms = None    # of which computing in its own thread (the rest: waiting)
+        self.plan_parts = {}       # wall ms of each step of that cycle (mark)
+        self.marks = []
         self.summary = dict(available=bool(self.tasks), active=False, explored_m2=0, zones=[], robots={},
                             cell=0.25, map_version=0)
         self.grid = None           # the shared map of the last plan
@@ -1192,18 +1195,29 @@ class Explorer:
     def plan_loop(self):
         while self.running:
             started = time.monotonic()
+            cpu_started = time.thread_time()
             self.wake.clear()
             try:
                 self.plan()
                 self.plan_ms = round((time.monotonic()-started)*1000)
+                self.plan_cpu_ms = round((time.thread_time()-cpu_started)*1000)
+                parts = {}
+                for (_, before), (name, after) in zip(self.marks, self.marks[1:]):
+                    parts[name] = round((after-before)*1000)
+                self.plan_parts = parts
             except Exception as error:   # a planning error must never leave a robot driving
                 print(f'exploration : {error!r}', flush=True)
                 for task in self.tasks.values():
                     task.set_plan('waiting')
             self.wake.wait(max(0.05, self.config['period_s']-(time.monotonic()-started)))
 
+    def mark(self, name):
+        """End of the step `name` of the planning cycle, for plan_parts."""
+        self.marks.append((name, time.perf_counter()))
+
     def plan(self):
         config, generation = self.config, self.generation
+        self.marks = [('start', time.perf_counter())]
         aligned = [w for w in self.workers.values() if w.config.get('aligned')]
         columns, robots, cell = [], [], 0.25
         for worker in aligned:
@@ -1230,6 +1244,7 @@ class Explorer:
         bodies = {}
         for task in self.tasks.values():
             bodies[task.body_key] = task.body
+        self.mark('columns')
         grid = build_map(columns, cell, robots, config, self.origin, [b[:3] for b in self.blocked],
                          self.memory, self.given_up, list(bodies.values()))
         if grid is None:
@@ -1244,6 +1259,7 @@ class Explorer:
                     with worker.cache_lock:
                         worker.cache.clear_columns(rows[stale, :2].astype(np.int32), float(grid.latest[i, j][stale].max()))
         self.grid = grid
+        self.mark('map')
         if self.autostart and grid.zones:
             self.autostart = False        # once: after that the buttons decide
             with self.lock:               # as `start`, but an order given by hand meanwhile stands
@@ -1281,6 +1297,7 @@ class Explorer:
                     entry['start'], entry['cost'] = start, cost
             searches.append(entry)
 
+        self.mark('views')
         # Only the zones a robot can drive to are tasks; islands seen from afar are not.
         fields = [entry['dist'] for entry in searches if entry['dist'] is not None]
         if fields:
@@ -1359,6 +1376,7 @@ class Explorer:
             task.set_plan('moving', (round(gx, 2), round(gy, 2), path[-1][2]), path, length)
             if not patrol:
                 zone_owner[zone] = task.id
+        self.mark('decide')
         if generation == self.generation:
             # The page shows what the robots drive on: the map of each body, with around
             # each robot of that body its own view.
@@ -1376,6 +1394,7 @@ class Explorer:
             shown.cls = shown.body_cls[first_key]
             self.shown = shown
             self.publish(shown, zone_owner, active)
+            self.mark('publish')
 
     # --- Car-like robots: route ---------------------------------------------
     def car_path(self, task, grid, cost, goal, goal_cell, pose):
@@ -1631,6 +1650,8 @@ class Explorer:
         summary['robots'] = {task.id: task.public() for task in self.tasks.values()}
         summary['active'] = self.active
         summary['plan_ms'] = self.plan_ms
+        summary['plan_cpu_ms'] = self.plan_cpu_ms
+        summary['plan_parts'] = self.plan_parts
         # Something of ours may be moving: the fleet explores, or a robot is on its way to a point.
         orders = [task.manual for task in self.tasks.values()]
         summary['driving'] = (self.active or any(order and not order['held'] for order in orders)
