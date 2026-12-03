@@ -32,7 +32,7 @@ Le pont transmet les messages ROS 2 tels quels (CDR) : les quelques types utiles
 directement, sans ROS ni Docker.
 
 ```json
-{ "id": "sim-husky", "source": "zenoh", "endpoint": "tcp/192.168.1.104:7447",
+{ "id": "sim-husky", "source": "zenoh", "endpoint": "tcp/192.168.1.107:7447",
   "key_prefix": "husky", "topic": "point_cloud", "odom_topic": "odom",
   "tf_topic": "tf", "tf_static_topic": "/tf_static",
   "frame": "world", "base_frame": "husky/base_link",
