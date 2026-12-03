@@ -25,6 +25,7 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import time
 import urllib.parse
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +38,7 @@ from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
 from viewer.passages import CELL_M, HALF_LIFE_S
+from viewer.reconnect import ready
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
@@ -51,6 +53,7 @@ SCENE = None       # name of the scene being shown
 WORKERS = {}       # its robots,
 SOURCES = []       # their transports,
 EXPLORER = None    # their exploration
+EXPLORATION = None # its settings in the scene file, for an exploration started again (reconnect)
 WATCH = None       # and, if the scene has a post to guard, the watch around it
 SCENE_LIST = []    # the scenes offered to the page
 POOL = None
@@ -61,6 +64,18 @@ OPERATORS = frozenset(os.environ.get('OPTIMUS_OPERATORS', '').replace(',', ' ').
 PACKED_LAYERS = ('map', 'scan')   # clouds sent packed to the other machines (viewer/light.py)
 SEMANTIC_GZIP_LEVEL = 1           # the fastest, as for the other answers
 REMOTE_EXPLORE_EVERY = 2          # they get one exploration map in two (5 before gzip)
+
+
+RECONNECT_S = 5.0                 # a robot whose router did not answer is asked again this often
+
+
+def attach_zenoh(config, worker):
+    """The Zenoh source of a robot, given to its worker."""
+    from sources.zenoh_source import ZenohSource
+    source = ZenohSource(config, worker)
+    worker.lookup = source.lookup
+    worker.source = source
+    return source
 
 
 def connect(configs, pool):
@@ -79,11 +94,7 @@ def connect(configs, pool):
                 worker.source = source
                 SOURCES.append(source)
             elif config.get('source', 'ros') == 'zenoh':
-                from sources.zenoh_source import ZenohSource
-                source = ZenohSource(config, worker)
-                worker.lookup = source.lookup
-                worker.source = source
-                SOURCES.append(source)
+                SOURCES.append(attach_zenoh(config, worker))
             else:
                 if ros is None:
                     from sources import ros_source
@@ -104,13 +115,54 @@ def connect(configs, pool):
 
 def open_scene(name):
     """Start the robots and the exploration of a scene; they become the ones served."""
-    global SCENE, WORKERS, SOURCES, EXPLORER, WATCH
+    global SCENE, WORKERS, SOURCES, EXPLORER, WATCH, EXPLORATION
     config = load_scene(ROOT/SCENES[name])     # each robot with the body of its model
     workers, sources = connect(config['robots'], POOL)
     explorer = Explorer(workers, config.get('exploration'))
     watch = Watch(workers, config['surveillance']) if config.get('surveillance') else None
     SCENE, WORKERS, SOURCES, EXPLORER, WATCH = name, workers, sources, explorer, watch
+    EXPLORATION = config.get('exploration')
     return config
+
+
+def reconnect():
+    """Give their source to the robots of the scene whose router did not answer when it
+    opened, now that it does: a simulator or a robot started after the viewer. True when
+    a robot joined. The maps of the robots already there are kept."""
+    global EXPLORER
+    workers = WORKERS
+    found = ready(workers)
+    if not found:
+        return False
+    with SWITCH:
+        if workers is not WORKERS or EXPLORER.status()['driving']:
+            return False          # another scene by now, or a robot of ours on its way: later
+        joined = []
+        for worker in found:
+            try:
+                SOURCES.append(attach_zenoh(worker.config, worker))
+            except Exception as error:
+                worker.error = f'Source indisponible : {error}'[:250]
+                continue
+            worker.error = 'En attente du LiDAR'
+            joined.append(worker.config['id'])
+        if not joined:
+            return False
+        # The exploration lists the robots it may drive when it starts: a new one, which
+        # knows those that have just joined. Nothing was moving: nothing is stopped.
+        previous, EXPLORER = EXPLORER, Explorer(WORKERS, EXPLORATION)
+        previous.close()
+        print(f"reconnexion : {', '.join(joined)}", flush=True)
+        return True
+
+
+def reconnect_loop():
+    while True:
+        time.sleep(RECONNECT_S)
+        try:
+            reconnect()
+        except Exception as error:
+            print(f'reconnexion : {error!r}', flush=True)
 
 
 def scene_list():
@@ -464,6 +516,7 @@ if __name__ == '__main__':
     for future in warmups:
         future.result()
     open_scene(first)
+    threading.Thread(target=reconnect_loop, daemon=True).start()
     SCENE_LIST = scene_list()
     port = int(os.environ.get('PORT', config['port']))   # PORT=8091 python3 server.py
     server = ThreadingHTTPServer((config.get('host','127.0.0.1'),port),Handler)

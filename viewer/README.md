@@ -7,6 +7,7 @@ Trois choses : le serveur HTTP, le traitement de chaque robot, la page web.
 | `server.py` | Sert la page et l'API, choisit la scène (robots en direct ou démo) |
 | `stream_worker.py` | `RobotWorker` : un par robot, du scan reçu à la carte publiée |
 | `light.py` | Nuages compactés pour une machine du réseau |
+| `reconnect.py` | Les robots Zenoh dont le routeur ne répondait pas à l'ouverture de la scène : lesquels attendent, et si leur routeur répond maintenant |
 | `web/index.html`, `web/style.css` | La page et sa mise en forme |
 | `web/app.js` | Caméra, dessin, robots, tâches, poste gardé et contacts, mini-carte, commandes |
 | `web/cloud_renderer.js` | Rendu WebGL des nuages et du relief, couleurs partagées |

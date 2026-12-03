@@ -23,7 +23,11 @@ programme ne sait pas d'où ils viennent.
 
 `"source"` dans la configuration du robot choisit laquelle : `ros` (défaut),
 `zenoh` ou `demo`. Une source injoignable laisse son robot dans la liste, avec la
-raison ; les autres continuent.
+raison ; les autres continuent. Un robot Zenoh dont le routeur ne répondait pas à
+l'ouverture de la scène est redemandé toutes les 5 secondes (`viewer/reconnect.py`) :
+un simulateur ou un robot démarré après le visualiseur rejoint la scène tout seul, les
+cartes des robots déjà là sont gardées. Rien n'est refait tant qu'un robot de la scène
+roule sur ordre du visualiseur.
 
 ## Zenoh (`zenoh_source.py`)
 
