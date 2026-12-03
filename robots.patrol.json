@@ -22,6 +22,7 @@
       "deskew": true,
       "sensor_height_m": 0.74,
       "lowest_ring_deg": -15,
+      "drop_max_fall_deg": 3.0,
       "ground_max_rise_deg": 0.5,
       "ground_rise_margin_m": 0.06,
       "ground_floor_band_m": 0.15,

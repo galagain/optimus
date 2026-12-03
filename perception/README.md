@@ -227,6 +227,35 @@ git), reconnu à son SHA-256. `python3 -m perception.semantic_model` le téléch
 l'appelle sur le PC, et la construction de l'image Docker fait une inférence pour
 s'assurer que tout est là.
 
+## 6. Le sol absent (`floor_watch.py`)
+
+Un LiDAR ne reçoit rien d'un vide, et monté bas il ne voit pas non plus des marches
+qui descendent : ses rayons passent au-dessus de chaque marche et touchent plus bas,
+ou plus loin. Ce retour reste une mesure : en chemin, le rayon a **traversé le plan du
+sol**, et il n'y avait pas de sol à cet endroit. `FloorWatch` garde ces endroits, par
+case de la carte, pour un robot dont le sol est de niveau (`drop_max_fall_deg` et
+`sensor_height_m` dans son entrée) :
+
+- le sol est le plan sous le robot, autorisé à descendre de `drop_max_fall_deg` ; un
+  retour plus de `drop_margin_m` (0,20 m) sous ce plan l'a traversé, là où le rayon
+  coupe le plan (au plus à 6,5 m : plus loin les rayons sont trop rasants pour
+  distinguer un vide du reflet d'un sol brillant) ;
+- une case est tenue pour vide après **3 scans** qui y ont vu passer 3 rayons au
+  moins, sans qu'aucun n'y voie le sol entre-temps ; elle redevient du sol après 3
+  scans qui l'y voient (2 retours « sol » au moins), ou dès que le robot s'y tient ;
+- une case où le même scan voit le sol et le vide (le bord) n'est pas comptée : la
+  carte prend `drop_keep_m` de marge autour des cases vides.
+
+Ce qu'il ne voit pas : un vide plus proche que l'endroit où l'anneau le plus bas
+touche le sol (2,76 m pour le Patrol) quand le robot démarre à côté, et les rayons
+qui ne reviennent pas du tout. Coût : 4,3 ms par scan sur l'Orin avant
+l'accélération du comptage des cases (1,9 ms sur le portable après ; pas remesuré
+sur l'Orin). Sur les vrais scans du Patrol à l'arrêt dans le hall (120 scans, 3 déc.
+2026) : 218 cases, toutes dans un même secteur à gauche du robot, de 2,6 à 4,8 m,
+derrière la rambarde vitrée (les obstacles de la carte à 0,12–0,25 m) ; aucune
+ailleurs sur le sol brillant. La carte d'alors disait 35 de ces cases libres et 18
+frontières. Une seule position mesurée.
+
 ## Résultats mesurés
 
 Sur les scènes simulées étiquetées de `tools/evaluate_detection.py` (80 scans

@@ -80,6 +80,21 @@ colonnes d'élévation de tous les robots recalés.
   (`OTHER_BODY_S`) : sa carrosserie. La trace est datée pour cela (`trail_stamps`).
   Limite : un objet apparu moins de quelques secondes avant de passer sous l'anneau
   n'a pas le temps de « rester » et s'efface au bout de `standing_s`.
+- **Sol absent** (`drops`, `void_mask`) : un escalier qui descend ne renvoie rien à
+  un LiDAR monté bas (l'anneau le plus bas du VLP-16 plonge à 15°, un escalier à 30°),
+  et le disque aveugle sous le robot était tenu pour du sol libre : à 2 m de la
+  première marche la carte disait l'escalier libre, et son bord était une frontière à
+  explorer. Pour un robot qui le demande (`drop_max_fall_deg`,
+  [perception/README.md](../perception/README.md) § 6), les endroits où ses rayons ont
+  traversé le plan du sol sont tenus pour du vide, `drop_keep_m` (0,15 m) autour
+  aussi : ni sol, ni zone à explorer, affichés comme une pente ; le robot s'en tient à
+  la même distance que d'un obstacle, et sa propre vue ne les rouvre pas. En direct,
+  un robot voiture s'arrête (« Vide devant — arrêt ») si sa carrosserie, posée sur le
+  prochain mètre de son trajet (`DROP_LOOK_M`), couvre un tel endroit, en avant comme
+  en arrière ; le plan suivant constate que le trajet ne tient plus. En simulation
+  (escalier de 31° approché à 1 m/s) : cage marquée dès 3 m avant la première marche,
+  0 case libre sur les 110 du haut de l'escalier à toute distance (60 à 2 m et 110 à
+  1 m avant). Pas d'arrêt en direct pour les robots qui tournent sur place.
 - **Libre** : exploré, à plus de `robot_radius_m + safety_m` (0,75 m) de tout
   obstacle. Le coût de passage monte près des obstacles et sur les pentes.
 - **Un robot, sa carte** : obstacles, pentes, marge et coût dépendent du gabarit du robot

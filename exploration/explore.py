@@ -86,6 +86,7 @@ DEFAULTS = dict(
     min_weight=2,            # ground observations for a cell to count as explored
     gap_fill_m=0.6,          # unknown gaps up to twice this wide are bridged
     blind_radius_m=2.6,      # the LiDAR does not see the ground this close to the robot
+    drop_keep_m=0.15,        # where the floor was found missing (floor_watch.py), it is taken as missing this far around
     pocket_min_m2=3.0,       # smaller unknown pockets are not worth a visit
     inspect_radius_m=3.0,    # what is still unknown this close to where a robot has been cannot be seen
     standing_s=3.0,          # what a robot found standing this long ago at most is on the shared map; then only what stayed
@@ -133,6 +134,7 @@ CAR_ACCELERATION_MPS2 = 0.5      # 0 to 0.4 m/s in 0.8 s: 1.5 jolted the Patrol 
 CAR_DECELERATION_MPS2 = 0.8      # planned slowdowns (a turn, the end of a leg); a stop stays
                                  # immediate (halt)
 BLOCKED_AFTER_S = 3.0            # something stays in the way that long: its place is marked
+DROP_LOOK_M = 1.0                # the floor must be there this far along the route of a car-like robot
 BLOCKED_STATIC_S = 120.0         # how long a place found blocked is avoided...
 BLOCKED_MOVING_S = 15.0          # ... when only moving objects stood there: people move on
 BLOCKED_MARK_M = 0.15            # what is avoided around each return found in the way...
@@ -338,6 +340,21 @@ def returns_on_the_route(cloud, ground_z, pose, direction, start_m, poses, half_
         aside = -dx * math.sin(pose_yaw) + dy * math.cos(pose_yaw)
         touched |= (np.abs(ahead) < start_m) & (np.abs(aside) < half_width_m)
     return cloud[touched]
+
+
+def on_the_route(places, poses, half_length_m, half_width_m):
+    """True when one of `places` (N×2: x, y) lies under the body laid at one of `poses`
+    [(x, y, yaw), ...]: a rectangle `half_length_m` to the front and to the rear of its
+    middle, `half_width_m` to each side."""
+    for pose_x, pose_y, pose_yaw in poses:
+        dx = places[:, 0] - pose_x
+        dy = places[:, 1] - pose_y
+        ahead = dx * math.cos(pose_yaw) + dy * math.sin(pose_yaw)
+        aside = -dx * math.sin(pose_yaw) + dy * math.cos(pose_yaw)
+        under = (np.abs(ahead) < half_length_m) & (np.abs(aside) < half_width_m)
+        if under.any():
+            return True
+    return False
 
 
 def blocked_marks(hits, expiry, robot_id, stood):
@@ -560,8 +577,25 @@ def passages(grid, robots, owners, config):
     return limits, others
 
 
+def void_mask(grid, drops, keep_m):
+    """Cells of `grid` where the floor is missing. drops: arrays N×2 of the places (x, y)
+    where the robots' lidars found it missing (FloorWatch.drops); keep_m: how far around
+    each the floor is not trusted either (the cell that holds the edge is not marked)."""
+    void = np.zeros(grid.shape, dtype=bool)
+    for centres in drops or ():
+        if len(centres) == 0:
+            continue
+        column = np.floor(centres[:, 0]/grid.cell).astype(np.int64)-grid.x0
+        row = np.floor(centres[:, 1]/grid.cell).astype(np.int64)-grid.y0
+        inside = (row >= 0) & (row < grid.shape[0]) & (column >= 0) & (column < grid.shape[1])
+        void[row[inside], column[inside]] = True
+    if void.any():
+        void = dilate(void, keep_m/grid.cell+0.5)
+    return void
+
+
 def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=(),
-              bodies=None):
+              bodies=None, drops=None):
     """Traversability map from the robots' elevation columns.
 
     columns: list of arrays from SpatialCache.columns (x index, y index, ground, weight,
@@ -579,6 +613,8 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     memory: dict kept by the caller between two maps ('seen', 'inspected'): a cell
     once known never becomes a frontier again, whatever happens to its evidence.
     given_up: (x, y) of zones that did not open up; their surroundings count as inspected.
+    drops: where the floor is missing (void_mask): no robot goes there, nor closer than
+    it keeps from an obstacle, and there is nothing to explore; shown as a slope.
     bodies: the robot bodies to plan for (robot_body); by default the one of `config`.
     Each gets its own view in `grid.views` (body_key → cls, cost, free, frontier,
     obstacle, steep); grid.cls, cost, free, obstacle and steep are those of the first
@@ -650,9 +686,13 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
         if robot['pose']:
             grid.stamp(driven, *robot['pose'][:2], radius_m+0.35)
             grid.stamp(assumed, *robot['pose'][:2], config['blind_radius_m'])
+    # Where the floor is missing: a staircase going down gives the lidar no return, and
+    # the blind disc under the robot was taken as free ground up to its edge.
+    void = void_mask(grid, drops, config['drop_keep_m'])
+    closed = obstacle | void
     explored = (weight >= config['min_weight']) | driven
-    explored |= assumed & ~obstacle
-    filled = close(explored | obstacle, config['gap_fill_m']/cell) & ~obstacle
+    explored |= assumed & ~closed
+    filled = close(explored | closed, config['gap_fill_m']/cell) & ~closed
     known = explored | filled
 
     # Terrain everywhere it is needed: observed, else interpolated from around.
@@ -660,7 +700,7 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     bumps = np.zeros(shape, dtype=bool)
     for x, y, radius in blocked:
         grid.stamp(bumps, x, y, radius)
-    worth, seen = unknown_worth(grid, robots, known | obstacle, memory, given_up, config)
+    worth, seen = unknown_worth(grid, robots, known | closed, memory, given_up, config)
     near_unknown = ndimage.binary_dilation(worth, structure=np.ones((3, 3), dtype=bool))
     if origin is not None:
         ii, jj = np.nonzero(near_unknown)
@@ -676,6 +716,7 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
             continue
         body_obstacles = obstacles[key]
         steep = known & ~body_obstacles & ~driven & (slope > body['max_slope_deg'])
+        steep |= void & ~body_obstacles
         passable, free, cost = traversal(known, body_obstacles | steep | bumps, slope, body, config, cell)
         # Frontier: free cells touching an unknown area large enough to matter.
         body_frontier = free & near_unknown
@@ -686,7 +727,7 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
                                           obstacle=body_obstacles, steep=steep)
         frontier |= body_frontier
     first = grid.views[body_key(bodies[0])]
-    grid.known, grid.driven, grid.bumps = known, driven, bumps
+    grid.known, grid.driven, grid.bumps, grid.void = known, driven, bumps, void
     grid.obstacle, grid.steep = first.obstacle, first.steep
     grid.slices, grid.sliced = slices, sliced
     grid.cls, grid.terrain, grid.cost, grid.slope, grid.free = first.cls, terrain, first.cost, slope, first.free
@@ -919,6 +960,8 @@ def local_view(grid, rows, pose, config, body=None, me=None):
     slope = np.where(supported, slope, grid.slope[window])
     known = grid.known[window] | seen
     steep = known & ~obstacle & ~driven & (slope > body['max_slope_deg'])
+    if hasattr(grid, 'void'):
+        steep |= grid.void[window] & ~obstacle       # the floor is missing: its last scans do not put it back
     passable, free, cost = traversal(known, obstacle | steep | grid.bumps[window], slope, body, config, cell)
 
     # Applied a little beyond the radius: the clearances there take the corrected cells into account.
@@ -1101,6 +1144,7 @@ def assign(robots, zone_list, grid, config):
 
 TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', moving='Explore',
             blocked='Obstacle devant — contourne', giveway='Laisse passer un objet mobile',
+            drop='Vide devant — arrêt',
             stuck='Coincé — recule', done='Plus rien à explorer ici', nolidar='LiDAR muet — arrêt',
             nomaneuver='Aucune manœuvre possible — autre zone', turnaround='Change de sens',
             steering='Braque avant de partir',
@@ -1424,11 +1468,14 @@ class Explorer:
         config, generation = self.config, self.generation
         self.marks = [('start', time.perf_counter())]
         aligned = [w for w in self.workers.values() if w.config.get('aligned')]
-        columns, robots, cell = [], [], 0.25
+        columns, robots, drops, cell = [], [], [], 0.25
         for index, worker in enumerate(aligned):
             with worker.cache_lock:
                 columns.append(worker.cache.columns(config['obstacle_score']))
                 cell = worker.cache.elevation_cell
+            watch = getattr(worker, 'floor_watch', None)
+            if watch is not None:
+                drops.append(watch.drops())
             body = robot_body(worker.config, config)
             half_width_m = None
             if body['width_m'] is not None:
@@ -1455,7 +1502,7 @@ class Explorer:
             bodies[task.body_key] = task.body
         self.mark('columns')
         grid = build_map(columns, cell, robots, config, self.origin, [b[:3] for b in self.blocked],
-                         self.memory, self.given_up, list(bodies.values()))
+                         self.memory, self.given_up, list(bodies.values()), drops)
         if grid is None:
             return
         # A robot that still holds obstacle evidence where another has since seen
@@ -2170,6 +2217,8 @@ class Explorer:
         direction = FORWARD
         if linear < 0:
             direction = REVERSE
+        if self.drop_ahead(task, pose, linear):
+            return self.car_halt(task, 'drop')
         if self.car_blocked(task, scan, pose, direction, linear):
             return self.car_halt(task, 'blocked')
         if self.car_stuck(task, stamp, x, y, yaw, direction):
@@ -2181,6 +2230,26 @@ class Explorer:
         sent = car.ramp(task.command[0], linear, up_step, down_step)
         # the same arc at the speed really sent: the yaw rate follows the speed
         self.send(task, sent, angular * sent / linear)
+
+    def drop_ahead(self, task, pose, linear):
+        """True when the floor is missing (floor_watch.py) where the body of a car-like
+        robot is about to be, over the next DROP_LOOK_M of its route, forwards or
+        backwards. The map already keeps the routes away from such places; this stops a
+        robot whose route was made before the drop was found. The next plan finds that
+        the route no longer holds."""
+        watch = getattr(task.worker, 'floor_watch', None)
+        if watch is None:
+            return False
+        drops = watch.drops()
+        if len(drops) == 0:
+            return False
+        x, y, _, yaw = pose[:4]
+        reach = DROP_LOOK_M + 0.6 * abs(linear)
+        poses = task.follower.poses_ahead(x, y, yaw, reach, CORRIDOR_STEP_M)
+        keep = self.config['drop_keep_m'] + watch.cell_m / 2
+        half_length = task.body['robot_radius_m'] - 0.1 + keep
+        half_width = corridor_half_width_m(task.body) + keep
+        return on_the_route(drops, poses, half_length, half_width)
 
     def car_blocked(self, task, scan, pose, direction, linear):
         """True when returns of the live scan stand where the robot is about to drive,

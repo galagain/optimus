@@ -13,6 +13,7 @@ import time
 import numpy as np
 import project
 from perception.consistency import Monitor, describe
+from perception.floor_watch import FloorWatch
 from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
@@ -194,6 +195,8 @@ class RobotWorker:
         self.cache_lock = threading.Lock()
         self.cache = SpatialCache(config)
         self.tracker = Tracker(config)
+        # Where the floor is missing (stairs going down): only for a robot that asks, floor_watch.py.
+        self.floor_watch = FloorWatch.for_robot(config)
         self.objects = []
         # Coherence of the map: every scan is checked before it joins it (perception/consistency.py).
         # `frame` is the correction found so far, applied after the configured alignment;
@@ -364,6 +367,8 @@ class RobotWorker:
             self.cache.restore(geometry)
             self.cache.import_columns(rows)
             previous.close()
+            if self.floor_watch is not None:
+                self.floor_watch.moved(move)
             with self.frame_lock:
                 self.frame = move @ self.frame
                 self.moves.append(move)
@@ -387,6 +392,7 @@ class RobotWorker:
         with self.cache_lock:
             self.cache.close()
             self.cache = SpatialCache(self.config)
+            self.floor_watch = FloorWatch.for_robot(self.config)
             self.tracker.reset()
             if self.monitor:
                 self.monitor.reset()
@@ -495,6 +501,10 @@ class RobotWorker:
                     return
             labels, cache_metrics = self.cache.update(points, sensor, ground, rotation, origin, stamp)
             self.integrated += 1
+            if self.floor_watch is not None:
+                stands = (pose[0], pose[1], self.config.get('width_m', 0.6)/2)
+                self.floor_watch.update(points, ground, origin, ground_under_sensor(origin, self.config), stamp, stands)
+                cache_metrics['drop_cells'] = len(self.floor_watch.drops())
             # While its camera is being watched, the scan takes the colours of the picture.
             camera = getattr(self.source, 'camera', None)
             if camera is not None and camera.receiving:
