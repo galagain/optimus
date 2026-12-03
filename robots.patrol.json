@@ -4,6 +4,7 @@
   "label": "Patrol",
   "title": "Le Patrol en direct (ROS 2 : nuage du VLP-16, odométrie RKO-LIO)",
   "ground_workers": 2,
+  "semantic_classes": "indoor",
   "robots": [
     {
       "id": "patrol",

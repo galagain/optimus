@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import project
 from bodies import load_scene
+from perception import semantic
 from assistant.agent import Assistant
 from assistant.openai_client import OpenAIError
 from exploration.explore import Explorer
@@ -106,6 +107,7 @@ def open_scene(name):
     """Start the robots and the exploration of a scene; they become the ones served."""
     global SCENE, WORKERS, SOURCES, EXPLORER, WATCH
     config = load_scene(ROOT/SCENES[name])     # each robot with the body of its model
+    semantic.use_classes(config.get('semantic_classes', 'outdoor'))
     workers, sources = connect(config['robots'], POOL)
     explorer = Explorer(workers, config.get('exploration'))
     watch = Watch(workers, config['surveillance']) if config.get('surveillance') else None

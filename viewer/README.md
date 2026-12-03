@@ -77,9 +77,28 @@ que toutes les 8 s. Un client qui n'accepte pas gzip reçoit l'ancien format.
 
 ### Visualisation sémantique
 
-Le réseau SegFormer-B0 (150 classes d'ADE20K, regroupées en dix : sol, herbe, arbre,
-plante, roche et relief, chemin et route, eau, construction, ciel, autre) classe
-l'image de la caméra du robot ; `perception/semantic.py` le fait tourner avec
+Le réseau SegFormer-B0 (150 classes d'ADE20K) classe l'image de la caméra du robot. Ses
+classes sont regroupées selon la scène (`"semantic_classes"` à la racine du fichier de
+scène) : `"outdoor"`, le défaut, en dix (sol, herbe, arbre, plante, roche et relief,
+chemin et route, eau, construction, ciel, autre) ; `"indoor"` en treize (sol, mur,
+plafond, porte, vitre, garde-corps, escalier, personne, mobilier, écran et panneau,
+objet, véhicule, autre). C'est le même réseau : dehors, une personne tombe dans
+« Autre », un escalier ou une balustrade dans « Construction ». Mesuré sur sept images
+du Patrol dans un hall et 26 photos publiques (3 déc. 2026, PC, 2 threads) :
+
+- hall : sol, murs et personnes sont trouvés ; des plaques de sol brillant passent en
+  « Mur » et la balustrade vitrée aussi (ni vitre ni garde-corps). Face à SegFormer-B5
+  (640 px, 3,5 s l'image, pris comme référence), B0 8 bits est d'accord sur 76 % des
+  pixels (sol : 78 % de recouvrement). B1 et B2, 8 bits ou non, ne font pas mieux sur le
+  sol avec l'image écrasée en 512 × 512 (60 à 69 %) pour 1,7 à 4 fois le temps ; seul B1
+  en 640 × 360 égale B0 sur le sol et le dépasse sur les personnes (87 % contre 76 %) ;
+- escaliers : ceux vus de face, montants, sont trouvés par tous (3 photos sur 3). Vus
+  d'en haut, descendants, B0 en trouve 2 sur 8 et B5 4 sur 8 : la caméra ne suffit pas
+  pour le vide d'un escalier qui descend, c'est le lidar qui le garde (une case sans sol
+  vu n'est pas roulée). Photos de bâtiments prises à hauteur d'homme, pas la caméra du
+  robot : à refaire devant un vrai escalier.
+
+`perception/semantic.py` le fait tourner avec
 onnxruntime sur 2 threads du processeur, et `perception/camera.py` reporte les classes
 sur les points du lidar que la caméra voit. Sources :
 [modèle](https://huggingface.co/nvidia/segformer-b0-finetuned-ade-512-512),
