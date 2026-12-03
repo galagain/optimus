@@ -26,8 +26,8 @@ def drive(count, start=(-6.0, 0.0), step=0.15):
 class Replay:
     """What RobotWorker.finish does, without threads: review, correct, insert."""
 
-    def __init__(self):
-        self.cache, self.monitor = SpatialCache({}), C.Monitor({})
+    def __init__(self, cell=0.25):
+        self.cache, self.monitor = SpatialCache(dict(elevation_cell_m=cell)), C.Monitor({})
         self.frame, self.held, self.notes, self.stamp = np.eye(4), 0, [], 0.0
 
     def feed(self, sensor, rotation, origin, jump=None, elapsed=0.1):
@@ -79,8 +79,8 @@ class RegisterTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.TestCase):
-    def run_jump(self, jump):
-        replay, frames = Replay(), drive(60)
+    def run_jump(self, jump, cell=0.25):
+        replay, frames = Replay(cell), drive(60)
         for frame in frames[:35]:
             self.assertEqual(replay.feed(*frame), 'accept')
         before = replay.obstacles()
@@ -103,6 +103,19 @@ class MonitorTests(unittest.TestCase):
         self.assertLess(abs(left[2]), 0.08)
         self.assertLessEqual(replay.held, 2)       # the two scans that confirmed it
         self.assertLess(replay.obstacles(), before*1.6)          # one world, grown a little by the drive
+        replay.cache.close()
+
+    def test_the_check_is_the_same_on_cells_of_an_eighth_of_a_metre(self):
+        """The Patrol maps in cells of 0.125 m: the check runs on its own cells of 0.25 m."""
+        replay, _ = self.run_jump(None, cell=0.125)
+        self.assertEqual((replay.notes, replay.held), ([], 0))
+        replay.cache.close()
+        jump = C.motion(math.radians(7), 0.9, -0.6, 0.4)
+        replay, _ = self.run_jump(jump, cell=0.125)
+        left = C.describe(replay.frame @ jump)
+        self.assertLess(left[0], 0.25)
+        self.assertLess(abs(left[1]), 1.5)
+        self.assertLessEqual(replay.held, 2)
         replay.cache.close()
 
     def test_one_odd_scan_changes_nothing(self):

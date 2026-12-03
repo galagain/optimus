@@ -13,10 +13,12 @@ import time
 import numpy as np
 import project
 from perception.consistency import Monitor, describe
+from perception.floor_watch import FloorWatch
 from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
 from viewer.light import pack_cloud
+from viewer.heatmap import Heatmap, field
 
 
 # What a viewer elsewhere on the network receives, so that a few spectators on
@@ -191,14 +193,17 @@ class RobotWorker:
         self.scan_age_max = float(age) if age else None      # null or 0: every scan, however late
         self.state_lock = threading.Lock()
         self.cache_lock = threading.Lock()
-        self.cache = SpatialCache(config)
+        self.cache = self.new_cache()
         self.tracker = Tracker(config)
+        # Where the floor is missing (stairs going down): only for a robot that asks, floor_watch.py.
+        self.floor_watch = FloorWatch.for_robot(config)
         self.objects = []
         # Coherence of the map: every scan is checked before it joins it (perception/consistency.py).
         # `frame` is the correction found so far, applied after the configured alignment;
         # `moves` lists its successive steps, for the scans already on their way.
         self.monitor = Monitor(config) if config.get('consistency', True) else None
         self.frame, self.moves = np.eye(4), []
+        self.home = np.eye(4)    # the frame a reset of the map returns to (`place`)
         self.frame_lock = threading.Lock()
         self.integrated = 0      # scans in the map since it was last rebuilt
         self.notice = None       # (text, wall time) of the last correction, for the viewer
@@ -232,6 +237,9 @@ class RobotWorker:
             counts=[0,0,0,0])
         self.pose = None
         self.trail = []
+        self.trail_stamps = []   # sensor time at each point of the trail (exploration: trail_ages)
+        self.heatmap = Heatmap()
+        self.sensor = None       # where the sensor was at the last scan (map frame)
         self.error = 'En attente du LiDAR'
         self.completed_at = None
         self.scan_stamp = None   # sensor time of the last scan processed
@@ -241,6 +249,10 @@ class RobotWorker:
         self.snapshot_thread = threading.Thread(target=self.snapshots, daemon=True)
         self.thread.start()
         self.snapshot_thread.start()
+
+    def new_cache(self):
+        """The map of this robot, empty."""
+        return SpatialCache(self.config)
 
     def receive(self, scan):
         now = time.monotonic()
@@ -277,7 +289,7 @@ class RobotWorker:
         """Forget everything this robot has mapped, and the frame corrections found
         so far: the map starts again from the next scan."""
         with self.frame_lock:
-            self.frame = np.eye(4)
+            self.frame = self.home.copy()
         self.notice = None
         self.restart()
 
@@ -356,10 +368,12 @@ class RobotWorker:
             rows[:, :2] = centres[:, :2]
             rows[:, 2] += shift[2]
             rows[:, 5] += shift[2]
-            previous, self.cache = self.cache, SpatialCache(self.config)
+            previous, self.cache = self.cache, self.new_cache()
             self.cache.restore(geometry)
             self.cache.import_columns(rows)
             previous.close()
+            if self.floor_watch is not None:
+                self.floor_watch.moved(move)
             with self.frame_lock:
                 self.frame = move @ self.frame
                 self.moves.append(move)
@@ -371,16 +385,27 @@ class RobotWorker:
             with self.state_lock:
                 self.objects = []
                 self.trail = [[round(float(v), 2) for v in turn @ np.asarray(point)+shift] for point in self.trail]
+                self.heatmap = Heatmap()    # the cells were measured in the old frame
+                self.sensor = None
                 if self.pose:
                     self.pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), self.pose)[3]
         self.note(text)
+
+    def place(self, move, text):
+        """Put this robot's map and frame where somebody measured the robot to be
+        (exploration/explore.py, place_beside): `reanchor`, and a reset of the map comes
+        back to this frame, not to the one of its odometry."""
+        self.reanchor(move, text)
+        with self.frame_lock:
+            self.home = self.frame.copy()
 
     def reset_cache_if_needed(self):
         if self.cache_epoch == self.epoch:
             return
         with self.cache_lock:
             self.cache.close()
-            self.cache = SpatialCache(self.config)
+            self.cache = self.new_cache()
+            self.floor_watch = FloorWatch.for_robot(self.config)
             self.tracker.reset()
             if self.monitor:
                 self.monitor.reset()
@@ -399,6 +424,9 @@ class RobotWorker:
                 self.metrics['counts'] = [0,0,0,0]
                 self.pose = None
                 self.trail = []
+                self.trail_stamps = []
+                self.heatmap = Heatmap()
+                self.sensor = None
                 self.error = 'Réinitialisation de l’odométrie'
 
     def fail(self, counter, error):
@@ -486,6 +514,10 @@ class RobotWorker:
                     return
             labels, cache_metrics = self.cache.update(points, sensor, ground, rotation, origin, stamp)
             self.integrated += 1
+            if self.floor_watch is not None:
+                stands = (pose[0], pose[1], self.config.get('width_m', 0.6)/2)
+                self.floor_watch.update(points, ground, origin, ground_under_sensor(origin, self.config), stamp, stands)
+                cache_metrics['drop_cells'] = len(self.floor_watch.drops())
             # While its camera is being watched, the scan takes the colours of the picture.
             camera = getattr(self.source, 'camera', None)
             if camera is not None and camera.receiving:
@@ -494,6 +526,7 @@ class RobotWorker:
                 except Exception as error:      # odd image: the map does not depend on it
                     camera.problem = str(error)[:120]
             objects = self.tracker.step(points, labels, stamp, self.cache.ground_at, origin[:2])
+            heatmap = self.heatmap
         packed = np.empty((len(points),4),dtype=np.float32)
         packed[:,:3] = points
         packed[:,3] = labels
@@ -506,12 +539,21 @@ class RobotWorker:
             self.scan_bytes = scan_bytes
             self.objects = objects
             self.pose = pose
+            if heatmap is self.heatmap:        # no reanchor since this scan was placed
+                floor_z = None
+                if self.config.get('sensor_height_m') is not None:
+                    floor_z = float(origin[2])-self.config['sensor_height_m']
+                heatmap.measure(points, floor_z)
+                self.sensor = [float(value) for value in origin]
             if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
                 self.trail = []      # the robot was moved: a new path starts here
+                self.trail_stamps = []
             if not self.trail or math.dist(self.trail[-1], pose[:3]) > 0.25:
                 self.trail.append([round(value,2) for value in pose[:3]])
+                self.trail_stamps.append(stamp)
                 if len(self.trail) > 2000:  # keep the whole path, at half the density
                     self.trail = self.trail[::2]
+                    self.trail_stamps = self.trail_stamps[::2]
             self.metrics.update(cache_metrics)
             self.metrics['processed_scans'] += 1
             self.metrics['processed_points'] += len(points)
@@ -570,6 +612,15 @@ class RobotWorker:
                 light = self.light = (cloud[::step].tobytes(), self.elevation_bytes, self.map_version,
                                       self.map_epoch, now)
         return light[:4]
+
+    def heat_snapshot(self):
+        """For the page's heat map: how much its lidar has touched each cell since its
+        map began (None before any scan), and where it could measure the ground in
+        theory (viewer/heatmap.py)."""
+        with self.state_lock:
+            current = self.epoch == self.cache_epoch
+            heat = self.heatmap.snapshot() if current else None
+            return dict(epoch=self.epoch, heat=heat, field=field(self.config, self.sensor if current else None))
 
     def status(self, light=False):
         now = time.monotonic()

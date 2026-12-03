@@ -7,6 +7,7 @@ Trois choses : le serveur HTTP, le traitement de chaque robot, la page web.
 | `server.py` | Sert la page et l'API, choisit la scène (robots en direct ou démo) |
 | `stream_worker.py` | `RobotWorker` : un par robot, du scan reçu à la carte publiée |
 | `light.py` | Nuages compactés pour une machine du réseau |
+| `shared_map.py` | La carte d'un robot donnée à un autre Optimus, et le robot « distant » qui la reçoit (carte commune de plusieurs robots) |
 | `web/index.html`, `web/style.css` | La page et sa mise en forme |
 | `web/app.js` | Caméra, dessin, robots, tâches, poste gardé et contacts, mini-carte, commandes |
 | `web/cloud_renderer.js` | Rendu WebGL des nuages et du relief, couleurs partagées |
@@ -34,6 +35,8 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
+| `GET /api/shared/<id>` | La carte d'un robot pour un autre Optimus qui la fusionne avec d'autres ([sources/README.md](../sources/README.md), « Carte commune ») : un en-tête JSON (pose, trace, sol absent, `latest`, `epoch` ; sa longueur dans `X-Metadata-Bytes`) puis les colonnes d'élévation en float32, champ après champ. `?since=<latest reçu>&epoch=<epoch reçu>` : seulement les colonnes regardées depuis |
+| `GET /api/heatmap` | Combien le LiDAR de chaque robot a touché chaque case (sol, murs, objets jusqu'à 2,5 m au-dessus du sol) depuis le début de sa carte, dans le repère de cette carte. Le JSON fournit la scène, la taille de case et, pour chaque robot, son époque, le champ théorique de son LiDAR sur le sol `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`) et `heat` (`null` avant le premier scan) : une image `width` × `height` dont la case (`i0`+a, `j0`+b) est l'octet b·`width`+a de `levels` (0 jamais touchée, sinon 1 à 255, logarithme du nombre de retours) et de `heights` (hauteur du retour le plus bas, en pas de `z_step_m` au-dessus de `z0`), tous deux en base64 |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
@@ -76,9 +79,28 @@ que toutes les 8 s. Un client qui n'accepte pas gzip reçoit l'ancien format.
 
 ### Visualisation sémantique
 
-Le réseau SegFormer-B0 (150 classes d'ADE20K, regroupées en dix : sol, herbe, arbre,
-plante, roche et relief, chemin et route, eau, construction, ciel, autre) classe
-l'image de la caméra du robot ; `perception/semantic.py` le fait tourner avec
+Le réseau SegFormer-B0 (150 classes d'ADE20K) classe l'image de la caméra du robot. Ses
+classes sont regroupées selon la scène (`"semantic_classes"` à la racine du fichier de
+scène) : `"outdoor"`, le défaut, en dix (sol, herbe, arbre, plante, roche et relief,
+chemin et route, eau, construction, ciel, autre) ; `"indoor"` en treize (sol, mur,
+plafond, porte, vitre, garde-corps, escalier, personne, mobilier, écran et panneau,
+objet, véhicule, autre). C'est le même réseau : dehors, une personne tombe dans
+« Autre », un escalier ou une balustrade dans « Construction ». Mesuré sur sept images
+du Patrol dans un hall et 26 photos publiques (3 déc. 2026, PC, 2 threads) :
+
+- hall : sol, murs et personnes sont trouvés ; des plaques de sol brillant passent en
+  « Mur » et la balustrade vitrée aussi (ni vitre ni garde-corps). Face à SegFormer-B5
+  (640 px, 3,5 s l'image, pris comme référence), B0 8 bits est d'accord sur 76 % des
+  pixels (sol : 78 % de recouvrement). B1 et B2, 8 bits ou non, ne font pas mieux sur le
+  sol avec l'image écrasée en 512 × 512 (60 à 69 %) pour 1,7 à 4 fois le temps ; seul B1
+  en 640 × 360 égale B0 sur le sol et le dépasse sur les personnes (87 % contre 76 %) ;
+- escaliers : ceux vus de face, montants, sont trouvés par tous (3 photos sur 3). Vus
+  d'en haut, descendants, B0 en trouve 2 sur 8 et B5 4 sur 8 : la caméra ne suffit pas
+  pour le vide d'un escalier qui descend, c'est le lidar qui le garde (une case sans sol
+  vu n'est pas roulée). Photos de bâtiments prises à hauteur d'homme, pas la caméra du
+  robot : à refaire devant un vrai escalier.
+
+`perception/semantic.py` le fait tourner avec
 onnxruntime sur 2 threads du processeur, et `perception/camera.py` reporte les classes
 sur les points du lidar que la caméra voit. Sources :
 [modèle](https://huggingface.co/nvidia/segformer-b0-finetuned-ade-512-512),
@@ -169,6 +191,25 @@ une modification.
   noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
   *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
   leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
+- **Heat map.** Le bouton *Heat map* montre **ce que le LiDAR de chaque robot visible
+  a touché** depuis le début de sa carte, vu de dessus, comme une carte des endroits où
+  les gens courent : chaque case de 25 cm compte ses retours (le sol, et ce qui est posé
+  dessus jusqu'à 2,5 m : murs, personnes, objets ; un scan sur cinq), et la page la
+  peint du presque noir (peu touchée) au rouge, à l'orange puis au blanc (très touchée),
+  sur une échelle logarithmique, avec un halo. Les couloirs clairs sont ceux où le
+  robot a roulé et regardé, les traits clairs sont les murs ; là où deux robots ont
+  touché le même endroit, la plus claire des deux couleurs est gardée. Le cumul repart
+  de zéro quand la carte du robot est réinitialisée ou recalée. Seul le sol était
+  compté au début : un Patrol à l'arrêt n'allumait que quelques arcs, là où tombent ses
+  anneaux les plus bas (3 déc. 2026).
+  Les deux cercles en pointillé bornent le **sol mesurable en théorie** : là où le LiDAR
+  pourrait mesurer le sol s'il était plat et dégagé, entre l'endroit où son anneau le
+  plus bas touche le sol (`sensor_height_m` et `lowest_ring_deg` du robot ; 2,76 m
+  pour le Patrol) et la portée de sa carte (`cache_radius_m`). Ce qui reste noir dans
+  cet anneau est ce que le robot ne voit pas : caché par un obstacle, un sol qui ne
+  renvoie rien, ou pas de sol du tout. Elle remplace la vue *Passages* (les cases où
+  les robots étaient passés) ; elle montrait d'abord le sol mesuré à l'instant, qui
+  s'éteignait en 15 s, et cumule depuis le 3 déc. 2026.
 - **Caméra de la vue.** Elle suit la carte qui grandit tant qu'on ne l'a pas
   déplacée ; le bouton Recentrer (touche F) relance ce suivi.
 - **Tâches.** Le trajet de chaque robot est en pointillés animés à sa couleur, son

@@ -57,7 +57,8 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   cesse est du feuillage ; une cellule dynamique isolée est du bruit.
   La dernière décision est gardée quand la cellule sort de la fenêtre
   (`latch_labels`).
-- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm). Par colonne : la
+- **Élévation** : une grille 2,5D de `elevation_cell_m` (25 cm ; 12,5 cm pour le Patrol, la
+  même pour tous les robots d'une scène : leurs colonnes sont fusionnées case à case). Par colonne : la
   hauteur du sol, le sommet des objets statiques, et deux **évidences d'obstacle**
   de 0 à 8, pour deux usages (voir [exploration/README.md](../exploration/README.md), § 1).
   - **Ce qui s'y tient maintenant** (`live`). Elle monte quand un scan trouve des
@@ -101,6 +102,34 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   derniers disent à eux seuls : la hauteur la plus basse sur laquelle ils
   s'accordent, et une évidence calculée comme `live` mais partie de zéro au plus
   ancien de ces scans. C'est la matière de la vue de chaque robot.
+- **Tranches de hauteur** : les deux évidences, comptées aussi séparément dans huit
+  tranches au-dessus du sol local (0,10 / 0,20 / 0,35 / 0,50 / 0,70 / 1,00 / 1,30 /
+  1,80 / 2,50 m, `kSliceEdges`), pour que chaque robot lise ce qui le gêne (`max_step_m`,
+  `height_m` ; exploration) : le Patrol s'arrête devant un câble de 0,15 m que la bande
+  unique ne voit pas, un quadrupède passe sous une table. Mêmes règles, tranche par
+  tranche : `live` monte et descend scan à scan, ce qui reste demande 2 s de retours dans
+  la colonne, et un rayon qui traverse l'endroit les efface. Sans sol connu autour, un
+  retour plus bas que le capteur compte dans toutes les tranches : un obstacle pour tous.
+  `columns(score)` les rend en masques (bit k : tranche k au moins à `score`) ;
+  `local_columns(n, score)` aussi, pour la vue locale. Ce qu'un objet bas demande en plus
+  (un lidar à quelques mètres ne le touche qu'avec une nappe à la fois, le sol à côté est
+  dans la même colonne, et plus près que 2,2 m aucune nappe ne l'atteint) : les tranches
+  se mesurent depuis le sol le plus bas à 0,5 m autour (vu de loin, le dessus de l'objet
+  passe pour du sol et soulève celui de sa colonne) ; `live` ne baisse sur du sol seul
+  qu'après 4 scans sans retour ; ce qui reste y entre après 2 s de retours quel que soit
+  le vote, et le sol ne l'efface que vu à hauteur du sol (sous la première tranche : le
+  dessus d'un chemin de câbles vu de loin passe pour du sol) ; un rayon qui traverse
+  l'endroit l'efface aussi, à moins de 3 m seulement si ce qui était là était haut
+  (hauteur moyenne d'au moins 0,35 m : un rayon visé sur un objet bas passe par-dessus).
+  Sur un essai simulé (le Patrol fonce à 0,4 m/s vers un chemin de câbles de 0,15 m),
+  l'obstacle apparaît à 2,4 m du pare-chocs et reste entier jusqu'au bout ; avant, il
+  n'apparaissait jamais, puis, avec les seules tranches, à moitié. Une première version
+  ignorait tout sol pour ce qui reste et n'effaçait rien à moins de 3 m : une personne
+  arrêtée 2 s devant le Patrol garé restait sur sa carte après son départ (simulé : 27
+  cases 19 s après, 1 avec les deux règles ci-dessus).
+- **Vu à travers** : seules les colonnes qui ont une évidence sont visitées (l'ensemble
+  `standing`), et non plus toutes celles d'un carré de 60 m de côté à chaque scan
+  (58 000 recherches avec des cases de 25 cm, 231 000 avec des cases de 12,5 cm).
 - **Correction du sol** (`ground_refine`) : un point « sol » 0,5 m au-dessus du
   terrain déjà établi est retiré, un point posé dessus est ajouté.
 - **Publication** : à l'instantané, ce qui a été enregistré à hauteur de corps là où
@@ -197,6 +226,35 @@ git), reconnu à son SHA-256. `python3 -m perception.semantic_model` le téléch
 `--check` dit s'il est en place. Pour le Patrol, `scripts/fetch_optimus_semantic.sh`
 l'appelle sur le PC, et la construction de l'image Docker fait une inférence pour
 s'assurer que tout est là.
+
+## 6. Le sol absent (`floor_watch.py`)
+
+Un LiDAR ne reçoit rien d'un vide, et monté bas il ne voit pas non plus des marches
+qui descendent : ses rayons passent au-dessus de chaque marche et touchent plus bas,
+ou plus loin. Ce retour reste une mesure : en chemin, le rayon a **traversé le plan du
+sol**, et il n'y avait pas de sol à cet endroit. `FloorWatch` garde ces endroits, par
+case de la carte, pour un robot dont le sol est de niveau (`drop_max_fall_deg` et
+`sensor_height_m` dans son entrée) :
+
+- le sol est le plan sous le robot, autorisé à descendre de `drop_max_fall_deg` ; un
+  retour plus de `drop_margin_m` (0,20 m) sous ce plan l'a traversé, là où le rayon
+  coupe le plan (au plus à 6,5 m : plus loin les rayons sont trop rasants pour
+  distinguer un vide du reflet d'un sol brillant) ;
+- une case est tenue pour vide après **3 scans** qui y ont vu passer 3 rayons au
+  moins, sans qu'aucun n'y voie le sol entre-temps ; elle redevient du sol après 3
+  scans qui l'y voient (2 retours « sol » au moins), ou dès que le robot s'y tient ;
+- une case où le même scan voit le sol et le vide (le bord) n'est pas comptée : la
+  carte prend `drop_keep_m` de marge autour des cases vides.
+
+Ce qu'il ne voit pas : un vide plus proche que l'endroit où l'anneau le plus bas
+touche le sol (2,76 m pour le Patrol) quand le robot démarre à côté, et les rayons
+qui ne reviennent pas du tout. Coût : 4,3 ms par scan sur l'Orin avant
+l'accélération du comptage des cases (1,9 ms sur le portable après ; pas remesuré
+sur l'Orin). Sur les vrais scans du Patrol à l'arrêt dans le hall (120 scans, 3 déc.
+2026) : 218 cases, toutes dans un même secteur à gauche du robot, de 2,6 à 4,8 m,
+derrière la rambarde vitrée (les obstacles de la carte à 0,12–0,25 m) ; aucune
+ailleurs sur le sol brillant. La carte d'alors disait 35 de ces cases libres et 18
+frontières. Une seule position mesurée.
 
 ## Résultats mesurés
 

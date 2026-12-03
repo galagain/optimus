@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from bodies import load_scene
 from perception.terrain_ground import terrain_ground
 from viewer.stream_worker import calculate_ground
 
@@ -105,7 +106,7 @@ def scan_of(blocks=(), ramp_start_m=None):
 def patrol_settings():
     """The Patrol's entry of robots.patrol.json: the values that run on the robot."""
     path = Path(__file__).parents[1] / 'robots.patrol.json'
-    scene = json.loads(path.read_text())
+    scene = load_scene(path)
     return scene['robots'][0]
 
 
