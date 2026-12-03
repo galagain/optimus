@@ -18,8 +18,8 @@
       "tf_static_topic": "/tf_static",
       "odom_topic": "rko_lio/odom",
       "reset_topic": "rko_lio/reset_count",
-      "frame": "odom",
-      "base_frame": "base_link",
+      "frame": "scout/odom",
+      "base_frame": "scout/base_link",
       "aligned": true,
       "alignment": [
         0,
