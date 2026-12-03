@@ -66,6 +66,20 @@ colonnes d'élévation de tous les robots recalés.
 - **Obstacle** : évidence d'au moins 3 (voir
   [perception/README.md](../perception/README.md)). **Pente** : terrain lissé à plus
   de `max_slope_deg` (22°) sur un mètre.
+- **Ce que le LiDAR trouve reste sur la carte, y compris là où le robot est déjà
+  passé** : seules ses données disent si la chose est encore là (`passages`).
+  Jusqu'au 3 déc. 2026, tout ce qui était à moins du rayon du robot de sa trace
+  entière, et à moins d'un mètre de lui, était effacé à chaque carte : sur le Patrol,
+  un objet de 0,43 m de haut posé dans une allée déjà roulée était lu « libre » à 6 m
+  (mesuré : 0 case obstacle sur 5 près de la trace, 10 sur 11 ailleurs), et ce qui
+  passait sous l'anneau le plus bas de son LiDAR (un objet de 0,4 m : à moins de
+  0,5 m du pare-chocs) disparaissait au moment où seule la carte le savait encore là.
+  Deux choses ne sont pas des obstacles : ce que les colonnes d'un robot gardent sous
+  sa propre carrosserie à l'instant (il y est), et ce que le LiDAR d'un **autre**
+  robot trouve là où celui-ci se tient, ou a trouvé sur son passage jusqu'à 5 s après
+  (`OTHER_BODY_S`) : sa carrosserie. La trace est datée pour cela (`trail_stamps`).
+  Limite : un objet apparu moins de quelques secondes avant de passer sous l'anneau
+  n'a pas le temps de « rester » et s'efface au bout de `standing_s`.
 - **Libre** : exploré, à plus de `robot_radius_m + safety_m` (0,75 m) de tout
   obstacle. Le coût de passage monte près des obstacles et sur les pentes.
 - **Un robot, sa carte** : obstacles, pentes, marge et coût dépendent du gabarit du robot

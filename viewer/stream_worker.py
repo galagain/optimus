@@ -233,6 +233,7 @@ class RobotWorker:
             counts=[0,0,0,0])
         self.pose = None
         self.trail = []
+        self.trail_stamps = []   # sensor time at each point of the trail (exploration: trail_ages)
         self.passages = Passages()
         self.error = 'En attente du LiDAR'
         self.completed_at = None
@@ -402,6 +403,7 @@ class RobotWorker:
                 self.metrics['counts'] = [0,0,0,0]
                 self.pose = None
                 self.trail = []
+                self.trail_stamps = []
                 self.passages = Passages()
                 self.error = 'Réinitialisation de l’odométrie'
 
@@ -516,10 +518,13 @@ class RobotWorker:
                 self.passages.enter(pose[0], pose[1], pose[2] if floor is None else floor, now)
             if self.trail and math.dist(self.trail[-1], pose[:3]) > 3.0:
                 self.trail = []      # the robot was moved: a new path starts here
+                self.trail_stamps = []
             if not self.trail or math.dist(self.trail[-1], pose[:3]) > 0.25:
                 self.trail.append([round(value,2) for value in pose[:3]])
+                self.trail_stamps.append(stamp)
                 if len(self.trail) > 2000:  # keep the whole path, at half the density
                     self.trail = self.trail[::2]
+                    self.trail_stamps = self.trail_stamps[::2]
             self.metrics.update(cache_metrics)
             self.metrics['processed_scans'] += 1
             self.metrics['processed_points'] += len(points)

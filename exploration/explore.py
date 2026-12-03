@@ -145,6 +145,8 @@ GIVEWAY_HALF_WIDTH_M = 1.5       # ... when it is less than this to the side of 
 GIVEWAY_CONFIRM_S = 0.3          # ... and has stayed in its way this long
 GIVEWAY_HOLD_S = 1.0             # the robot sets off again once nothing was there this long
 OWN_BODY_M = 1.5                 # a "moving object" this close to a robot is that robot itself
+OTHER_BODY_S = 5.0               # what a robot finds where another one passed, up to this long
+#                                  after it passed, is that other robot's body
 DYNAMIC_CLASS = 3                # class of a moving point in a scan (viewer/README.md)
 BODY_LOW_M = 0.2                 # returns between these heights above the ground are in
 BODY_HIGH_M = 1.3                # the way of a robot body
@@ -470,6 +472,94 @@ def traversal(known, lethal, slope, body, config, cell):
     return passable, free, cost
 
 
+def passage_ages(grid, points, ages, radius_m):
+    """For each cell of `grid`, how many seconds ago a body last covered it (inf: never).
+    points: [(x, y), ...] where the middle of the robot was; ages: how long ago, one per
+    point; radius_m: how far around its middle the body covers the ground."""
+    passed = np.full(grid.shape, np.inf, dtype=np.float32)
+    if len(points) == 0:
+        return passed
+    points = np.asarray(points, dtype=np.float64)
+    column = np.floor(points[:, 0]/grid.cell).astype(np.int64)-grid.x0
+    row = np.floor(points[:, 1]/grid.cell).astype(np.int64)-grid.y0
+    reach = int(math.ceil(radius_m/grid.cell))
+    di, dj = np.mgrid[-reach:reach+1, -reach:reach+1]
+    in_disc = di*di+dj*dj <= (radius_m/grid.cell)**2
+    di, dj = di[in_disc], dj[in_disc]
+    i = (row[:, None]+di[None, :]).ravel()
+    j = (column[:, None]+dj[None, :]).ravel()
+    age = np.repeat(np.asarray(ages, dtype=np.float32), len(di))
+    inside = (i >= 0) & (i < grid.shape[0]) & (j >= 0) & (j < grid.shape[1])
+    flat, age = i[inside]*grid.shape[1]+j[inside], age[inside]
+    # the most recent passage over each cell: sorted by cell then by age, the first of each
+    order = np.lexsort((age, flat))
+    flat, age = flat[order], age[order]
+    first = np.ones(len(flat), dtype=bool)
+    first[1:] = flat[1:] != flat[:-1]
+    passed.ravel()[flat[first]] = age[first]
+    return passed
+
+
+def passages(grid, robots, owners, config):
+    """What the robots' own bodies take off the map: (limits, others).
+
+    What a lidar finds is on the map, wherever the robot has driven before: only its data
+    tell whether something is still there. Until 3 Dec 2026 everything within the robot's
+    radius of its whole trail, and within a metre of the robot, was erased whenever it was
+    seen: on the Patrol an object 0.43 m high lying on an aisle it had driven read "free"
+    from 6 m away, and whatever went under the lowest ring of its lidar (0.4 m high:
+    closer than 0.5 m to the bumper) vanished when only the map could still tell it was
+    there. Two things remain that are no obstacle:
+    - what a robot's own columns hold under its body at this moment (`half_width_m`
+      around its middle): it stands there;
+    - what another robot's lidar finds where this one stands, or found where it passed up
+      to OTHER_BODY_S after it passed (its radius around its trail): its body.
+
+    limits: for each set of columns, a grid of seconds: what that robot found in a cell
+    longer ago than that is erased (inf: nothing is). A set of columns that belongs to
+    no robot given (`owners`: None) is treated as another robot's; with a trail that
+    gives no ages, as before: nothing stands where any robot has driven.
+    others: robot id -> where another robot stands or has just passed, for local_view."""
+    shape = grid.shape
+    own, body = {}, {}
+    for k, robot in enumerate(robots):
+        radius_m = robot.get('radius_m') or config['robot_radius_m']
+        if k in owners:
+            here = [robot['pose'][:2]] if robot['pose'] else []
+            own[k] = passage_ages(grid, here, [0.0]*len(here), robot.get('half_width_m') or radius_m)
+        if len(robots) == 1 and owners == [k]:
+            continue                          # alone on the map: nobody sees its body
+        points = [point[:2] for point in robot.get('trail') or ()]
+        ages = robot.get('trail_ages')
+        if ages is None or len(ages) != len(points):
+            ages = [0.0]*len(points)          # an undated trail: as if the robot had just passed
+        around = passage_ages(grid, points, list(ages), radius_m)
+        if robot['pose']:
+            here = np.zeros(shape, dtype=bool)
+            grid.stamp(here, *robot['pose'][:2], radius_m+0.35)
+            around[here] = 0.0
+        body[k] = around-OTHER_BODY_S
+    limits = []
+    for owner in owners:
+        limit = np.full(shape, np.inf, dtype=np.float32)
+        for k in range(len(robots)):
+            if k == owner:
+                limit = np.minimum(limit, own[k])
+            elif k in body:
+                limit = np.minimum(limit, body[k])
+        limits.append(limit)
+    others = {}
+    for k, robot in enumerate(robots):
+        if robot.get('id') is None:
+            continue
+        mask = np.zeros(shape, dtype=bool)
+        for other, passed in body.items():
+            if other != k:
+                mask |= passed <= 0
+        others[robot['id']] = mask
+    return limits, others
+
+
 def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=None, given_up=(),
               bodies=None):
     """Traversability map from the robots' elevation columns.
@@ -482,7 +572,9 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     This map only holds what stays: what stands somewhere for a moment is each robot's
     own business (local_view).
     robots: [{'pose': (x, y, z, yaw) or None, 'trail': [[x, y, z], ...], 'radius_m': its
-    robot_radius_m (optional)}].
+    robot_radius_m (optional)}]. Also optional, for what its body takes off the map
+    (passages): 'id', 'columns' (which of `columns` are its own, by index), 'trail_ages'
+    (seconds since it was at each point of its trail) and 'half_width_m' (of its body).
     blocked: extra (x, y, radius) discs to avoid (bumps).
     memory: dict kept by the caller between two maps ('seen', 'inspected'): a cell
     once known never becomes a frontier again, whatever happens to its evidence.
@@ -492,7 +584,17 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     obstacle, steep); grid.cls, cost, free, obstacle and steep are those of the first
     body, grid.frontier gathers the frontiers of all of them.
     Returns a Grid with cls, ground, cost, slope, zones… or None without data."""
-    columns = [c for c in columns if len(c)]
+    kept, owners = [], []
+    for index, rows in enumerate(columns):
+        if not len(rows):
+            continue
+        kept.append(rows)
+        owner = None
+        for k, robot in enumerate(robots):
+            if robot.get('columns') == index:
+                owner = k
+        owners.append(owner)
+    columns = kept
     if not columns:
         return None
     if not bodies:
@@ -518,7 +620,8 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     shape = (int(high[1])-y0+pad+1, int(high[0])-x0+pad+1)
     grid = Grid(cell, x0, y0, shape)
 
-    weight, total, score, latest, slices, sliced = fuse_columns(columns, grid, config)
+    limits, grid.others = passages(grid, robots, owners, config)
+    weight, total, score, latest, slices, sliced = fuse_columns(columns, grid, config, limits)
     grid.score, grid.latest = score, latest
     observed = weight > 0
     ground = np.full(shape, np.nan, dtype=np.float32)
@@ -531,7 +634,8 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     for body_obstacles in obstacles.values():
         obstacle |= body_obstacles
 
-    # Where a robot drove is free ground; a robot is not an obstacle to the map.
+    # Where a robot drove is explored ground. What stands there is what the lidars say:
+    # the robots' own bodies are already out of the columns (passages).
     driven = np.zeros(shape, dtype=bool)
     assumed = np.zeros(shape, dtype=bool)
     for robot in robots:
@@ -546,7 +650,6 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
         if robot['pose']:
             grid.stamp(driven, *robot['pose'][:2], radius_m+0.35)
             grid.stamp(assumed, *robot['pose'][:2], config['blind_radius_m'])
-    obstacle &= ~driven
     explored = (weight >= config['min_weight']) | driven
     explored |= assumed & ~obstacle
     filled = close(explored | obstacle, config['gap_fill_m']/cell) & ~obstacle
@@ -571,7 +674,7 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
         key = body_key(body)
         if key in grid.views:
             continue
-        body_obstacles = obstacles[key] & ~driven
+        body_obstacles = obstacles[key]
         steep = known & ~body_obstacles & ~driven & (slope > body['max_slope_deg'])
         passable, free, cost = traversal(known, body_obstacles | steep | bumps, slope, body, config, cell)
         # Frontier: free cells touching an unknown area large enough to matter.
@@ -609,11 +712,13 @@ def close(mask, radius_cells):
     return edt(grown) > radius_cells
 
 
-def fuse_columns(columns, grid, config):
+def fuse_columns(columns, grid, config, limits=None):
     """The robots' elevation columns on `grid`: (weight and weighted sum of the ground
     observations, obstacle evidence and time of the robot that looked last and has an
     opinion, its height slices (masks, see body_obstacle), and where that robot gave
-    slices)."""
+    slices).
+    limits: for each set of columns, what the robots' bodies take off it (passages): the
+    obstacle evidence of a column found longer ago than the seconds of its cell."""
     shape = grid.shape
     weight = np.zeros(shape, dtype=np.float32)
     total = np.zeros(shape, dtype=np.float32)
@@ -621,22 +726,27 @@ def fuse_columns(columns, grid, config):
     latest = np.full(shape, -np.inf, dtype=np.float32)
     slices = np.zeros(shape, dtype=np.int32)
     sliced = np.zeros(shape, dtype=bool)
-    for rows in columns:
+    for index, rows in enumerate(columns):
         i, j = rows[:, 1].astype(np.int64)-grid.y0, rows[:, 0].astype(np.int64)-grid.x0
         inside = (i >= 0) & (i < shape[0]) & (j >= 0) & (j < shape[1])
         if not inside.all():                 # columns far from any ground seen (build_map)
             rows, i, j = rows[inside], i[inside], j[inside]
+        gone = np.zeros(len(rows), dtype=bool)
+        if limits is not None:
+            # found before a robot's body was there (never found: nothing to erase anyway)
+            found_ago = rows[:, 8] if rows.shape[1] > 8 else np.full(len(rows), np.inf, dtype=np.float32)
+            gone = found_ago > limits[index][i, j]
         seen = ~np.isnan(rows[:, 2]) & (rows[:, 3] > 0)
         weight[i[seen], j[seen]] += rows[seen, 3]
         total[i[seen], j[seen]] += rows[seen, 3]*rows[seen, 2]
         stamps = rows[:, 6] if rows.shape[1] > 6 else np.zeros(len(rows), dtype=np.float32)
-        evidence = rows[:, 4]
+        evidence = np.where(gone, 0, rows[:, 4])
         decided = np.ones(len(rows), dtype=bool)
         if rows.shape[1] > 8:
             # What a robot finds standing somewhere at this moment is on the map while
             # it sees it (column 7, found within `standing_s`: column 8), a wall from the
             # first look. Once out of sight, only what has stayed is kept (column 4).
-            standing = (rows[:, 7] >= config['obstacle_score']) & (rows[:, 8] <= config['standing_s'])
+            standing = (rows[:, 7] >= config['obstacle_score']) & (rows[:, 8] <= config['standing_s']) & ~gone
             evidence = np.where(standing, np.maximum(evidence, rows[:, 7]), evidence)
             # A robot has an opinion on a column when something is there for it, or when
             # it sees that nothing stands there. One that only keeps the memory of
@@ -652,6 +762,7 @@ def fuse_columns(columns, grid, config):
             masks = rows[:, SLICE_STAY_FIELD].astype(np.int32)
             now = rows[:, SLICE_AGE_FIELD] <= config['standing_s']
             masks |= np.where(now, rows[:, SLICE_LIVE_FIELD], 0).astype(np.int32)
+            masks[gone] = 0
             slices[i[newer], j[newer]] = masks[newer]
         sliced[i[newer], j[newer]] = rows.shape[1] >= COLUMN_FIELDS
     return weight, total, score, latest, slices, sliced
@@ -721,7 +832,7 @@ def map_rows(grid, cls):
     return rows
 
 
-def local_view(grid, rows, pose, config, body=None):
+def local_view(grid, rows, pose, config, body=None, me=None):
     """The map as one robot drives on it: the shared one (the view of its `body`), with
     what the robot's own last scans say laid over it around the robot. Returns a copy of
     `grid` whose `cost` and `cls` are that robot's.
@@ -738,7 +849,11 @@ def local_view(grid, rows, pose, config, body=None):
     - elsewhere (under the robot, behind something, a place barely seen) the cell is
       what the shared map remembers.
     A body with its own heights (sized) reads the slices of these scans in its band.
-    The shared map still decides what is explored and where the frontiers are."""
+    The shared map still decides what is explored and where the frontiers are.
+    me: the id of the robot (as given to build_map). What its scans find where another
+    robot stands or has just passed is that robot's body, not an obstacle; what they find
+    around itself, or where it drove before, is real (its lidar does not see its own
+    body). Without `me`, as before 3 Dec 2026: nothing stands where any robot has driven."""
     body = body or robot_body({}, config)
     shared = grid.views.get(body_key(body)) if hasattr(grid, 'views') else None
     shared = shared or SimpleNamespace(cls=grid.cls, cost=grid.cost, obstacle=grid.obstacle,
@@ -795,7 +910,11 @@ def local_view(grid, rows, pose, config, body=None):
     clear[i[empty], j[empty]] = True
 
     driven = grid.driven[window]
-    obstacle = (standing | (shared.obstacle[window] & ~clear)) & ~driven
+    bodies = driven
+    others = getattr(grid, 'others', {})
+    if me is not None and me in others:
+        bodies = others[me][window]
+    obstacle = (standing | (shared.obstacle[window] & ~clear)) & ~bodies
     _, slope, supported = slopes(ground, seen, cell, config['blind_radius_m'])
     slope = np.where(supported, slope, grid.slope[window])
     known = grid.known[window] | seen
@@ -991,6 +1110,19 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             reached='Point atteint — attend un ordre', nearest='Au plus près du point demandé',
             unreachable='Point inaccessible — attend un ordre',
             parked='À l’arrêt — attend un ordre', step='Exécute un déplacement')
+
+
+def trail_ages(worker):
+    """Seconds between each point of a robot's trail and its last scan, on the clock of
+    its scans; None for a worker that does not date its trail. Its state_lock is held."""
+    stamps = getattr(worker, 'trail_stamps', None)
+    latest = getattr(worker, 'scan_stamp', None)
+    if stamps is None or latest is None or len(stamps) != len(worker.trail):
+        return None
+    ages = []
+    for stamp in stamps:
+        ages.append(max(0.0, latest-stamp))
+    return ages
 
 
 class Task:
@@ -1293,14 +1425,18 @@ class Explorer:
         self.marks = [('start', time.perf_counter())]
         aligned = [w for w in self.workers.values() if w.config.get('aligned')]
         columns, robots, cell = [], [], 0.25
-        for worker in aligned:
+        for index, worker in enumerate(aligned):
             with worker.cache_lock:
                 columns.append(worker.cache.columns(config['obstacle_score']))
                 cell = worker.cache.elevation_cell
-            radius_m = robot_body(worker.config, config)['robot_radius_m']
+            body = robot_body(worker.config, config)
+            half_width_m = None
+            if body['width_m'] is not None:
+                half_width_m = body['width_m']/2
             with worker.state_lock:
                 robots.append(dict(id=worker.config['id'], pose=worker.pose, trail=list(worker.trail),
-                                   radius_m=radius_m))
+                                   trail_ages=trail_ages(worker), radius_m=body['robot_radius_m'],
+                                   half_width_m=half_width_m, columns=index))
         now = time.monotonic()
         self.blocked = self.marks_left(now)
         if self.origin is None:
@@ -1354,7 +1490,7 @@ class Explorer:
                 if config['local_radius_m'] > 0 and task.worker.config.get('aligned'):
                     with task.worker.cache_lock:
                         local = task.worker.cache.local_columns(config['local_scans'], config['obstacle_score'])
-                view = entry['grid'] = local_view(grid, local, pose, config, task.body)
+                view = entry['grid'] = local_view(grid, local, pose, config, task.body, task.id)
                 cost = view.cost
                 others = [o for o in tasks if o is not task and poses.get(o.id)]
                 if others:
