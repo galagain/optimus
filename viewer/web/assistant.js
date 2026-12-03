@@ -84,6 +84,28 @@ async function assistantSpeak(text) {
   } catch (error) { console.error(error); }      // the answer is on the screen anyway
 }
 
+// A recording as 16 kHz mono WAV, the one format every browser can make and every
+// transcription model reads. What MediaRecorder gives depends on the browser (WebM in
+// Chrome, Ogg in Firefox, MP4 in Safari), and the browser can always decode its own.
+async function speechWav(recording) {
+  const context = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const heard = await context.decodeAudioData(await recording.arrayBuffer());
+    const rate = 16000, offline = new OfflineAudioContext(1, Math.max(1, Math.ceil(heard.duration * rate)), rate);
+    const source = offline.createBufferSource();
+    source.buffer = heard; source.connect(offline.destination); source.start();
+    const samples = (await offline.startRendering()).getChannelData(0);
+    const view = new DataView(new ArrayBuffer(44 + 2 * samples.length));
+    const text = (at, word) => [...word].forEach((letter, k) => view.setUint8(at + k, letter.charCodeAt(0)));
+    text(0, 'RIFF'); view.setUint32(4, 36 + 2 * samples.length, true); text(8, 'WAVEfmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);     // PCM, one channel
+    view.setUint32(24, rate, true); view.setUint32(28, 2 * rate, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    text(36, 'data'); view.setUint32(40, 2 * samples.length, true);
+    for (let k = 0; k < samples.length; k++) view.setInt16(44 + 2 * k, Math.max(-1, Math.min(1, samples[k])) * 32767, true);
+    return new Blob([view], {type: 'audio/wav'});
+  } finally { context.close(); }
+}
+
 // One click starts the recording, the next one ends it (30 s at most): the words are
 // then written out by the server and sent as if they had been typed.
 async function assistantListen() {
@@ -105,12 +127,15 @@ async function assistantListen() {
     stream.getTracks().forEach(track => track.stop());
     assistant.recorder = null;
     $('assistant-mic').classList.remove('live'); $('assistant-mic').setAttribute('aria-pressed', 'false');
-    const sound = new Blob(chunks, {type: recorder.mimeType || 'audio/webm'});
+    // The type of the pieces themselves: Firefox's recorder names none (and records Ogg).
+    let sound = new Blob(chunks, {type: chunks[0]?.type || recorder.mimeType || 'audio/webm'});
     if (sound.size < 1500) { assistantState(); return; }      // a click and nothing said
     assistant.busy = true; assistantState('transcrit…');
     let text = '';
     try {
+      try { sound = await speechWav(sound); } catch (error) { console.error(error); }      // else as recorded: the server reads its format
       text = (await assistantCall('/api/assistant/transcribe', sound, (sound.type || 'audio/webm').split(';')[0])).text;
+      if (!text) assistantSay('error', 'Rien entendu : vérifier le micro, ou écrire le message.');
     } catch (error) { assistantSay('error', error.message); }
     assistant.busy = false; assistantState();
     if (text) assistantSend(text);

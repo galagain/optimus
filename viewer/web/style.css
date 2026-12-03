@@ -110,24 +110,21 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 /* Map tools at the top; display controls and scene switcher below the map. */
 .control-strip {
   display: flex; align-items: center; gap: 3px; max-width: 100%; padding: 4px;
-  background: rgba(21, 24, 29, .92); border: 1px solid rgba(201, 218, 228, .14); border-radius: 12px;
-  box-shadow: 0 3px 14px rgba(0, 0, 0, .24); backdrop-filter: blur(14px);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  backdrop-filter: blur(14px);
 }
 .control-strip button { min-height: 32px; justify-content: center; white-space: nowrap; }
-.control-strip button:hover { background: rgba(255, 255, 255, .06); color: var(--text); }
-.control-strip button.on { background: #323940; color: #f2f5f6; }
 .group { display: flex; align-items: center; gap: 2px; }
-.legend-bar { align-self: flex-start; min-height: 42px; min-width: 0; }
+.map-tools { min-width: 0; }
+.legend-bar { min-width: 0; padding-right: 7px; border-right: 1px solid var(--line); }
+#legend, #legend-explore { flex-wrap: wrap; }
 .legend-bar:not(:has(> :not([hidden]):not(:empty))) { display: none; }
 .map-actions { flex: none; }
-.map-actions button { min-width: 34px; color: #c1c9d0; }
+.map-actions button { min-width: 34px; }
 .map-actions svg { width: 16px; height: 16px; }
 .map-dock { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .view-bar { justify-content: center; flex-wrap: wrap; }
 .view-options { border-left: 1px solid var(--line); margin-left: 3px; padding-left: 7px; }
-.scene-bar { padding: 4px; border-radius: 999px; gap: 2px; background: rgba(16, 20, 23, .95); }
-.scene-bar button { padding: 5px 15px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-.scene-bar button.on { color: #b7f4df; background: #1d3831; }
 .scene-bar button:disabled { opacity: .5; cursor: progress; }
 #explore { color: var(--text); padding: 6px 12px 6px 9px; font-weight: 500; }
 #explore svg { fill: currentColor; stroke: none; }
@@ -200,9 +197,6 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 
 @media (max-width: 720px) {
   body { gap: 8px; padding: max(8px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom)); }
-  .map-header { display: grid; grid-template-columns: 1fr auto; gap: 5px; }
-  .map-actions { grid-column: 2; grid-row: 1; }
-  .legend-bar { grid-column: 1 / -1; grid-row: 2; justify-self: center; min-height: 32px; }
   .view-bar { width: fit-content; gap: 2px; }
   .view-bar .group { display: contents; }
   .control-strip button { padding: 6px 9px; }
@@ -216,6 +210,10 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
   #minimap { width: 132px; height: 99px; }
   .map-overlays:has(#alert:not([hidden]), #order:not([hidden])) #minimap { top: 46px; }
   .robot.camera { max-width: 100%; }
+}
+@media (max-width: 520px) {
+  .map-header { flex-direction: column; gap: 4px; }
+  .map-tools { align-self: flex-end; }
 }
 @media (max-width: 380px) {
   #reset.armed { max-width: 76px; gap: 4px; padding: 4px 6px; white-space: normal; line-height: 1.15; }

@@ -191,12 +191,19 @@ class AssistantTests(unittest.TestCase):
         self.assertIn('trop d’étapes', self.assistant.message('boucle')['reply'])
 
     def test_recording_and_voice(self):
-        self.assertEqual(self.assistant.transcribe(b'OggS-sound', 'audio/ogg; codecs=opus'), 'Optimus, avance.')
+        # Firefox records Ogg and its recorder names no type: the page then said "webm".
+        self.assertEqual(self.assistant.transcribe(b'OggS-sound', 'audio/webm'), 'Optimus, avance.')
         path, content_type, body = Stub.seen[-1]
         self.assertTrue(content_type.startswith('multipart/form-data; boundary='))
         self.assertIn(b'filename="parole.ogg"', body)
         self.assertIn(b'gpt-4o-mini-transcribe', body)
         self.assertIn(b'OggS-sound', body)
+        self.assertIn(b'Content-Type: audio/ogg', body)
+        names = {b'RIFF\0\0\0\0WAVEfmt ': 'wav', b'\x1aE\xdf\xa3\x9fB': 'webm', b'\0\0\0\x1cftypM4A ': 'm4a',
+                 b'ID3\x04': 'mp3', b'\xff\xfb\x90': 'mp3', b'fLaC': 'flac', b'OggS': 'ogg'}
+        for start, extension in names.items():
+            self.assertEqual(openai_client.container(start, 'audio/ogg')[0], extension)
+        self.assertEqual(openai_client.container(b'????', 'audio/mp4; codecs=mp4a')[0], 'm4a')   # unknown bytes: as announced
         self.assertEqual(self.assistant.speech('Bonjour.'), b'ID3-mp3')
         self.assertEqual(json.loads(Stub.seen[-1][2])['voice'], 'alloy')
 

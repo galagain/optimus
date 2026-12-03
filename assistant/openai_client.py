@@ -102,11 +102,33 @@ def respond(settings, instructions, items, tools, previous=None):
     return answer.get('id'), ''.join(text).strip(), calls
 
 
-def transcribe(settings, audio, content_type):
-    """The words of a recording (bytes as the browser made them: webm, ogg, mp4, wav)."""
+def container(audio, content_type=''):
+    """(file extension, media type) of a recording, read from its first bytes: what a
+    browser says of its own recording is not to be trusted (Firefox records Ogg and its
+    recorder names no type at all), and OpenAI refuses a file whose name lies about it
+    ("Audio file might be corrupted or unsupported")."""
+    head = bytes(audio[:12])
+    if head[:4] == b'OggS':
+        return 'ogg', 'audio/ogg'
+    if head[:4] == b'\x1aE\xdf\xa3':
+        return 'webm', 'audio/webm'
+    if head[:4] == b'RIFF' and head[8:12] == b'WAVE':
+        return 'wav', 'audio/wav'
+    if head[4:8] == b'ftyp':
+        return 'm4a', 'audio/mp4'
+    if head[:4] == b'fLaC':
+        return 'flac', 'audio/flac'
+    if head[:3] == b'ID3' or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
+        return 'mp3', 'audio/mpeg'
     kind = content_type.split(';')[0].strip().lower()
-    extension = {'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'mp4', 'audio/mpeg': 'mp3',
-                 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/x-m4a': 'm4a'}.get(kind, 'webm')
+    known = {'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3',
+             'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/x-m4a': 'm4a', 'audio/flac': 'flac'}
+    return known.get(kind, 'webm'), kind if kind in known else 'audio/webm'
+
+
+def transcribe(settings, audio, content_type=''):
+    """The words of a recording (bytes as the browser made them: wav, webm, ogg, mp4)."""
+    extension, kind = container(audio, content_type)
     boundary = uuid.uuid4().hex
     fields = dict(model=settings['stt_model'])
     if settings.get('language'):
@@ -114,7 +136,7 @@ def transcribe(settings, audio, content_type):
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
              for name, value in fields.items()]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="parole.{extension}"\r\n'
-                 f'Content-Type: {kind or "audio/webm"}\r\n\r\n'.encode()+audio+b'\r\n')
+                 f'Content-Type: {kind}\r\n\r\n'.encode()+audio+b'\r\n')
     parts.append(f'--{boundary}--\r\n'.encode())
     answer = call(settings, '/audio/transcriptions', b''.join(parts), f'multipart/form-data; boundary={boundary}')
     return answer.get('text', '').strip()
