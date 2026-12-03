@@ -19,7 +19,7 @@ FLEET = [(0.0, 0.0)]
 
 
 def person_at(x, y):
-    return dict(x=x, y=y, moving=True)
+    return dict(x=x, y=y, moving=True, size=[0.5, 0.5, 1.7])
 
 
 def curvatures_along(route, start):
@@ -75,6 +75,16 @@ class MovingObjectsTest(unittest.TestCase):
     def test_a_person_well_to_the_side_does_not(self):
         beside = [person_at(1.0, 2.0)]
         self.assertFalse(moving_in_the_way(beside, ROBOT_POSE, FORWARD, FLEET))
+
+    def test_a_low_moving_object_does_not_when_people_only_count(self):
+        """A still box whose outline shifts as the robot drives by is flagged moving: 0.4 m
+        high, it is no person (giveway_min_height_m 0.9 on the Patrol)."""
+        box = person_at(PERSON_GAP_M, 0.3)
+        box['size'] = [0.5, 0.5, 0.4]
+        person = person_at(PERSON_GAP_M, 0.3)
+        self.assertFalse(moving_in_the_way([box], ROBOT_POSE, FORWARD, FLEET, 0.9))
+        self.assertTrue(moving_in_the_way([box], ROBOT_POSE, FORWARD, FLEET))
+        self.assertTrue(moving_in_the_way([person], ROBOT_POSE, FORWARD, FLEET, 0.9))
 
     def test_people_are_forgotten_sooner_than_boxes(self):
         people = np.array([[2.0, 0.0, 0.8, DYNAMIC_CLASS]] * 5, dtype=np.float32)

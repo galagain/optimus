@@ -166,7 +166,10 @@ Le robot s'arrête de lui-même quand :
 - des retours du scan en direct se trouvent juste devant lui ; si cela dure, l'endroit
   est marqué et contourné ;
 - un objet mobile passe à moins de 2,5 m (les robots de la flotte ne comptent pas :
-  ils sont contournés) ;
+  ils sont contournés). `giveway_min_height_m` (0 ; 0,9 pour le Patrol) écarte les objets
+  plus bas : en roulant, 24 seulement des 200 objets « mobiles » du Patrol avaient la
+  taille d'une personne, les autres étaient des choses immobiles dont le contour bougeait.
+  Ce qui est vraiment sur son chemin l'arrête toujours (retours du scan juste devant) ;
 - il n'avance plus, ou ne pivote plus, malgré la commande : il recule et marque
   l'endroit.
 
