@@ -143,10 +143,11 @@ class SpatialCache:
         return [int(value) for value in counts]
 
     def import_columns(self, rows):
-        """Elevation columns (metric x, y, ground, weight, evidence of what stays, top,
-        stamp, evidence of what stands there now) from a moved map."""
+        """Elevation columns from a moved map: the rows of `columns`, x and y in metres."""
         self.alive()
         rows = np.ascontiguousarray(rows, dtype=np.float32)
+        if rows.ndim != 2 or rows.shape[1] != 9:
+            raise ValueError('Elevation columns have 9 values')
         LIB.elevation_import(self.handle, rows, len(rows))
 
     def clear_columns(self, cells, stamp):
@@ -193,13 +194,14 @@ class SpatialCache:
         return output[:size]
 
     def columns(self):
-        """N×8 float32 for the traversability map every robot shares: column x index,
+        """N×9 float32 for the traversability map every robot shares: column x index,
         y index, ground height (NaN unknown), ground observations, evidence (0..8) that
         something stays in the way, top, sensor time of the last look at the column,
-        evidence (0..8) that something stands there now, whatever it is."""
+        evidence (0..8) that something stands there now, whatever it is, and how many
+        seconds ago this robot last found something there (inf: never)."""
         self.alive()
         capacity = LIB.elevation_size(self.handle)
-        output = np.empty((capacity, 8), dtype=np.float32)
+        output = np.empty((capacity, 9), dtype=np.float32)
         size = LIB.elevation_columns(self.handle, output, capacity)
         return output[:size]
 

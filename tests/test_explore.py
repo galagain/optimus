@@ -124,6 +124,45 @@ def seen(size=10.0, height=lambda x, y: 0*x, standing=(), hidden=()):
     return rows[keep].astype(np.float32)
 
 
+class SharedOpinionTests(unittest.TestCase):
+    """Which robot is believed where several know a column (build_map)."""
+    config = dict(explore.DEFAULTS)
+
+    def rows(self, stays, now, stamp, ago=0.0):
+        """A square of ground with one column at (4.1, 0.1): evidence that something
+        stays there, evidence that something stands there now, time of the last look,
+        seconds since the robot last found something there."""
+        ground = columns()
+        rows = np.column_stack((ground, np.zeros(len(ground)), np.zeros(len(ground)), np.full(len(ground), np.inf)))
+        here = (rows[:, 0] == math.floor(4.1/CELL)) & (rows[:, 1] == 0)
+        rows[:, 6] = stamp
+        rows[here, 4], rows[here, 7], rows[here, 8] = stays, now, ago
+        return rows.astype(np.float32)
+
+    def at(self, *robots):
+        grid = explore.build_map(list(robots), CELL, [robot(0, 0)], self.config)
+        return grid.cls[grid.index(4.1, 0.1)]
+
+    def test_what_a_robot_sees_standing_is_on_the_map_while_it_sees_it(self):
+        self.assertEqual(self.at(self.rows(stays=0, now=8, stamp=10.0, ago=0.2)), OBSTACLE)
+        # Out of sight for longer than `standing_s`, and it never stayed: it has gone.
+        self.assertNotEqual(self.at(self.rows(stays=0, now=8, stamp=10.0, ago=5.0)), OBSTACLE)
+        # What stayed is kept, seen or not.
+        self.assertEqual(self.at(self.rows(stays=8, now=8, stamp=10.0, ago=500.0)), OBSTACLE)
+
+    def test_memory_of_a_glimpse_does_not_erase_what_another_robot_established(self):
+        established = self.rows(stays=8, now=8, stamp=10.0, ago=60.0)
+        glimpse = self.rows(stays=0, now=6, stamp=20.0, ago=8.0)      # later, but no opinion any more
+        self.assertEqual(self.at(established, glimpse), OBSTACLE)
+        self.assertEqual(self.at(glimpse, established), OBSTACLE)
+
+    def test_robot_that_sees_the_place_clear_later_is_believed(self):
+        established = self.rows(stays=8, now=8, stamp=10.0, ago=60.0)
+        clear = self.rows(stays=0, now=0, stamp=20.0, ago=np.inf)
+        self.assertNotEqual(self.at(established, clear), OBSTACLE)
+        self.assertEqual(self.at(self.rows(stays=8, now=8, stamp=30.0), clear), OBSTACLE)
+
+
 class LocalViewTests(unittest.TestCase):
     """A robot's own view: its last scans over the shared map, around it."""
     config = dict(explore.DEFAULTS, local_radius_m=6.0)
@@ -158,6 +197,21 @@ class LocalViewTests(unittest.TestCase):
         self.assertEqual(view.cost[view.index(2, 0)], 0)
         self.assertEqual(at(view, 2.6, 0), MARGIN)         # and the robot keeps its distance
         self.assertEqual(at(view, 2, 3), FREE)
+
+    def test_wall_whose_foot_is_seen_more_often_than_its_face_stays_a_wall(self):
+        # The shared map has a wall; of the robot's last scans, all saw the ground at its
+        # foot and a single one touched its face: not enough to call it an obstacle by
+        # themselves, and no proof that it has gone.
+        wall = lambda x, y: (np.abs(x-3) < .2) & (np.abs(y) < 3)
+        local = seen()
+        face = wall((local[:, 0]+.5)*CELL, (local[:, 1]+.5)*CELL)
+        local[face, 4:] = 1, 1
+        grid, view, at = self.view(columns(walls=[wall]), local)
+        self.assertEqual(at(view, 3, 0), OBSTACLE)
+        # A single look at bare ground does not erase it either.
+        local[face, 3:] = 1, 0, 0
+        grid, view, at = self.view(columns(walls=[wall]), local)
+        self.assertEqual(at(view, 3, 0), OBSTACLE)
 
     def test_one_odd_scan_is_not_an_obstacle(self):
         local = seen()
@@ -362,6 +416,47 @@ class ObstacleTests(unittest.TestCase):
         for index in range(15, 20):
             self.feed(self.body(5.1, 0.1), start+index*.2)
         self.assertEqual(self.score(-4.1, 0.1), 0)            # 0.6 s: it passed
+
+    def test_wall_seen_one_scan_out_of_four_does_not_wear_away(self):
+        for index in range(15):
+            self.feed(self.body(5.1, 0.1), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        # From afar the rays fall beside it most of the time, and the ground rings in its
+        # column keep coming back.
+        for index in range(15, 75):
+            self.feed(self.body(5.1, 0.1) if index % 4 == 0 else [], index*.4)
+            self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+
+    def backdrop(self):
+        """A wall 8 m away, behind the post as the sensor sees it."""
+        return np.array([[8.0, y, z] for y in np.arange(-.3, .5, .02) for z in np.arange(.3, 1.2, .05)])
+
+    def hide_the_ground_around_the_post(self):
+        self.floor = self.floor[np.hypot(self.floor[:, 0]-5.1, self.floor[:, 1]-0.1) > 0.6]
+
+    def test_what_has_left_is_cleared_once_scan_after_scan_sees_through_its_place(self):
+        for index in range(15):
+            self.feed(np.vstack((self.body(5.1, 0.1), self.backdrop())), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        self.hide_the_ground_around_the_post()                # no ground return says it has left
+        for index in range(15, 27):
+            self.feed(self.backdrop(), index*.2)
+        self.assertEqual(self.score(5.1, 0.1), 0)
+        self.assertEqual(self.live(5.1, 0.1), 0)
+
+    def test_wall_seen_end_on_is_not_worn_away_by_the_ray_that_skims_it(self):
+        # As a robot parked in line with a facade saw it (3 Dec 2026): no ray falls in
+        # this column of the wall any more; the rays beside it hit the wall in front of
+        # it, and one scan in five they are missing, while the one that skims the wall
+        # lands far behind.
+        for index in range(15):
+            self.feed(np.vstack((self.body(5.1, 0.1), self.backdrop())), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        self.hide_the_ground_around_the_post()
+        in_front = self.body(4.3, 0.1)
+        for index in range(15, 115):
+            self.feed(self.backdrop() if index % 5 == 0 else np.vstack((in_front, self.backdrop())), index*.2)
+            self.assertGreaterEqual(self.score(5.1, 0.1), 3)
 
     def test_local_view_forgets_what_its_last_scans_did_not_see(self):
         for index in range(15):

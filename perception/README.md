@@ -63,14 +63,22 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   - **Ce qui s'y tient maintenant** (`live`). Elle monte quand un scan trouve des
     retours entre 0,2 m et `robot_clearance_m` (1,3 m) au-dessus du sol local, quel
     que soit leur vote dynamique ; elle baisse quand le scan n'y voit plus que du
-    sol, ou quand un rayon traverse l'endroit et touche plus loin (jusqu'à 30 m ;
-    au-delà de 3 m du capteur, seulement si rien n'y a été touché depuis 4 scans,
-    pour ne pas faire clignoter les feuillages).
-  - **Ce qui y reste** (`obstacle`, celle de la carte commune). Elle ne monte que
-    lorsque des retours **non dynamiques** ont été trouvés dans la colonne pendant
-    2 s de temps capteur (une série s'interrompt après 1 s sans retour) : ce qui
-    passe ne reste jamais aussi longtemps dans une colonne de 25 cm. Elle baisse
-    comme la première.
+    sol, ou quand un rayon traverse l'endroit et touche plus loin (jusqu'à 30 m).
+    Au-delà de 3 m du capteur, il faut que rien n'y ait été touché depuis 4 scans
+    (les feuillages ne doivent pas clignoter) et que 4 scans de suite aient vu à
+    travers : un seul ne prouve rien à cette distance. Un rayon n'est connu qu'au
+    demi-degré, et celui qui frôle un mur vu en enfilade touche loin derrière ; il
+    suffit que ses deux ou trois voisins, qui touchent bien le mur, manquent dans
+    un scan pour que le mur paraisse parti. Un robot garé dans l'axe d'une façade
+    en effaçait ainsi 35 cellules en 2 min 30, et rien ne les lui rendait.
+  - **Ce qui y reste** (`obstacle`, celle de la carte commune). Une colonne n'y
+    entre que lorsque des retours y ont été trouvés pendant 2 s de temps capteur
+    (6 s si le vote les dit tous dynamiques : ce qui ne quitte pas sa colonne aussi
+    longtemps ne bouge pas, quel que soit son vote) : ce qui passe ne reste jamais
+    aussi longtemps dans une colonne de 25 cm. La série tolère 3 s sans retour : un
+    mur vu d'un robot qui roule n'est pas touché à chaque scan. Une fois entrée,
+    la colonne suit la règle de la première : un mur vu de loin, un scan sur
+    trois, ne doit pas s'user.
 - **Hauteur du sol**. Le terrain ne bouge pas : une observation qui s'accorde à
   15 cm près avec la hauteur fusionnée y est moyennée ; sinon c'est une autre
   surface, mise de côté.

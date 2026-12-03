@@ -3,9 +3,11 @@
 Two maps, for two questions.
 
 *Where to go* is answered by the map all the robots share and keep (`build_map`). It
-only holds what stays: the ground, and what has stood somewhere for a couple of
-seconds without being called dynamic (native.cpp). A car, a pedestrian or another robot
-passing by leaves nothing on it.
+only keeps what stays: the ground, and what has been found in the same place for a
+couple of seconds (native.cpp). What a robot finds standing somewhere is also on it
+while that robot sees it, and `standing_s` longer: a wall from the first look, a car
+for the time it is in view. A car, a pedestrian or another robot passing by leaves
+nothing behind.
 
 *Where a robot can drive now* is answered by that robot's own view (`local_view`):
 within `local_radius_m` of it, what its last `local_scans` scans alone say. Whatever
@@ -80,6 +82,7 @@ DEFAULTS = dict(
     blind_radius_m=2.6,      # the LiDAR does not see the ground this close to the robot
     pocket_min_m2=3.0,       # smaller unknown pockets are not worth a visit
     inspect_radius_m=3.0,    # what is still unknown this close to where a robot has been cannot be seen
+    standing_s=3.0,          # what a robot found standing this long ago at most is on the shared map; then only what stayed
     local_scans=15,          # a robot's own surroundings are judged on its last scans only: this many…
     local_radius_m=10.0,     # …and this far around it; 0: the shared map alone, as before
     recheck_s=20.0,          # the robots' maps are compared with each other this often
@@ -305,9 +308,10 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     """Traversability map from the robots' elevation columns.
 
     columns: list of arrays from SpatialCache.columns (x index, y index, ground, weight,
-    evidence that something stays there, top, time of the last look, ...). Where several
-    robots know a column, the obstacle evidence of the one that looked last is kept: what
-    a robot saw a minute ago does not stand against what another sees now. This map only
+    evidence that something stays there, top, time of the last look, evidence that
+    something stands there now). Where several robots know a column, the obstacle
+    evidence of the one that looked last and has an opinion is kept: what a robot saw a
+    minute ago does not stand against what another sees now. This map only
     holds what stays: what stands somewhere for a moment is each robot's own business
     (local_view).
     robots: [{'pose': (x, y, z, yaw) or None, 'trail': [[x, y, z], ...]}].
@@ -340,8 +344,21 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
         weight[i[seen], j[seen]] += rows[seen, 3]
         total[i[seen], j[seen]] += rows[seen, 3]*rows[seen, 2]
         stamps = rows[:, 6] if rows.shape[1] > 6 else np.zeros(len(rows), dtype=np.float32)
-        newer = stamps >= latest[i, j]
-        score[i[newer], j[newer]] = rows[newer, 4]
+        evidence = rows[:, 4]
+        decided = np.ones(len(rows), dtype=bool)
+        if rows.shape[1] > 8:
+            # What a robot finds standing somewhere at this moment is on the map while
+            # it sees it (column 7, found within `standing_s`: column 8), a wall from the
+            # first look. Once out of sight, only what has stayed is kept (column 4).
+            standing = (rows[:, 7] >= config['obstacle_score']) & (rows[:, 8] <= config['standing_s'])
+            evidence = np.where(standing, np.maximum(evidence, rows[:, 7]), evidence)
+            # A robot has an opinion on a column when something is there for it, or when
+            # it sees that nothing stands there. One that only keeps the memory of
+            # something it glimpsed has none: its look, however recent, does not erase
+            # what another robot has established.
+            decided = (evidence >= config['obstacle_score']) | (rows[:, 7] <= 0)
+        newer = decided & (stamps >= latest[i, j])
+        score[i[newer], j[newer]] = evidence[newer]
         latest[i[newer], j[newer]] = stamps[newer]
     grid.score, grid.latest = score, latest
     observed = weight > 0
@@ -437,12 +454,13 @@ def local_view(grid, rows, pose, config):
     rows: N×6 from SpatialCache.local_columns (x index, y index, ground, scans that saw
     it, evidence, scans that found something standing), in the cells of `grid`.
     pose: (x, y, ...) of the robot. Within `local_radius_m` of it:
-    - a cell these scans saw (its ground, or something standing on it) is what they say:
-      an obstacle the shared map has kept there and that is no longer seen does not
-      exist for this robot, and what stands there now does, whatever it is, at once;
+    - what two of these scans found standing somewhere is an obstacle, whatever it is
+      and whatever the shared map says, at once;
+    - where two of them saw the ground and none found anything on it, there is nothing:
+      an obstacle the shared map has kept there does not exist for this robot;
     - slopes come from the ground these scans saw, where they saw enough of it;
-    - a cell they did not see (under the robot, behind something) is what the shared
-      map remembers.
+    - elsewhere (under the robot, behind something, a place barely seen) the cell is
+      what the shared map remembers.
     The shared map still decides what is explored and where the frontiers are."""
     view = Grid(grid.cell, grid.x0, grid.y0, grid.shape)
     view.__dict__.update(grid.__dict__)
@@ -472,15 +490,21 @@ def local_view(grid, rows, pose, config):
     ground = np.full(shape, np.nan, dtype=np.float32)
     seen = np.zeros(shape, dtype=bool)
     standing = np.zeros(shape, dtype=bool)
+    clear = np.zeros(shape, dtype=bool)
     with_ground = ~np.isnan(rows[:, 2])
     ground[i[with_ground], j[with_ground]] = rows[with_ground, 2]
     seen[i[with_ground], j[with_ground]] = True
     # One odd scan does not make an obstacle: it takes two that find something there.
     there = (rows[:, 4] >= config['obstacle_score']) & (rows[:, 5] >= 2)
     standing[i[there], j[there]] = True
+    # Nor does one glimpse of the ground erase a wall: the place is clear when two of
+    # these scans saw its ground and none found anything on it. A wall seen at a slant
+    # shows its foot at every scan and its face one scan out of three.
+    empty = with_ground & (rows[:, 3] >= 2) & (rows[:, 5] == 0)
+    clear[i[empty], j[empty]] = True
 
     driven = grid.driven[window]
-    obstacle = np.where(seen | standing, standing, grid.obstacle[window]) & ~driven
+    obstacle = (standing | (grid.obstacle[window] & ~clear)) & ~driven
     _, slope, supported = slopes(ground, seen, cell, config['blind_radius_m'])
     slope = np.where(supported, slope, grid.slope[window])
     known = grid.known[window] | seen

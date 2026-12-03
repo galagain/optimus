@@ -118,11 +118,12 @@ struct Elevation {
     uint64_t hit = 0;              // last scan that found something standing there
     float stamp = 0;               // sensor time of the last look at this column, to rank the robots' opinions
     uint64_t seen = 0;
-    float since = NAN;             // when the present run of still returns began (s since the map began)
-    float last = NAN;              // when the last still return was found (same clock)
+    float since = NAN;             // when the present run of body returns began (s since the map began)
+    float last = NAN;              // when the last body return was found (same clock)
     float pending = NAN;           // ground height seen lately that disagrees with `ground`
     float pending_since = 0;       // when it was first observed (same clock)
     uint8_t pending_n = 0;         // scans that agree on it
+    uint8_t through = 0;           // scans in a row that saw through this column
 };
 // What one scan saw of a column near its sensor, for the local map (local_columns).
 struct LocalColumn {
@@ -142,6 +143,7 @@ struct Cache {
     std::unordered_map<int64_t, Elevation> elevation;
     std::deque<LocalScan> recent;  // the last scans, newest last: all the local map is made of
     double born = NAN;             // sensor time of the first scan of this map
+    float clock = 0;               // seconds from then to its last scan
     double elevation_cell;
     double clearance;              // height a robot needs: what hangs higher is not an obstacle
     bool refine;
@@ -372,35 +374,49 @@ static float local_ground(const Cache& cache, int64_t key) {
 //   robot body raises it; a scan that only finds ground there lowers it, so the trace
 //   of something that moved away fades in a few scans. Motion labels are deliberately
 //   ignored: a trunk wrongly called dynamic must still stop a robot.
-// - `obstacle`: what stays there, for the map every robot shares and keeps. It only
-//   grows once still returns (not labelled dynamic) have been found in the column for
-//   kStayS seconds of sensor time: a car, a pedestrian or another robot passing by
-//   never stays that long in one column, and leaves nothing. Before this rule every
-//   passage was written on the map, and was only erased if a robot happened to see the
-//   ground there again: after a few minutes the roads of the demo were lined with
-//   obstacles that did not exist (3 Dec 2026).
+// - `obstacle`: what stays there, for the map every robot shares and keeps. A column
+//   enters it once returns have been found there for kStayS seconds of sensor time
+//   (kStayLongS when the motion detector calls them all dynamic: what does not leave
+//   its column for that long is not moving, whatever it was called): a car, a
+//   pedestrian or another robot passing by never stays that long in one column, and
+//   leaves nothing. Once in, the column follows the rule of `live`: a wall seen from
+//   afar, one scan out of three, must not wear away. Before this rule every passage
+//   was written on the map, and was only erased if a robot happened to see the ground
+//   there again: after a few minutes the roads of the demo were lined with obstacles
+//   that did not exist (3 Dec 2026).
 constexpr int kObstacleMax = 8;
 constexpr float kBodyFloor = 0.20f;
-constexpr float kStayS = 2.0f;             // still returns for that long: it stays
-constexpr float kRunGapS = 1.0f;           // without one for that long, the run starts over
+constexpr float kStayS = 2.0f;             // returns for that long: it stays
+constexpr float kStayLongS = 6.0f;         // ... when all of them are called dynamic
+// A wall seen from a moving robot is not touched at every scan (the rays fall beside
+// its column one scan out of two or three): the run goes on through such gaps. With
+// 1 s a quarter of the wall columns never entered the map (3 Dec 2026).
+constexpr float kRunGapS = 3.0f;           // without a return for that long, the run starts over
 // Within kBlindM ground returns cannot clear a column (the LiDAR does not see the
 // ground there): being seen through once is enough. Farther away rays also pass
 // through foliage, and a tree must not blink in and out: a column is only cleared
-// when nothing has been found there for kQuietScans scans.
+// when nothing has been found there for kQuietScans scans, and when that many scans
+// in a row have seen through it. One scan proves nothing at that distance: a ray is
+// only known to the half degree, and the one that skims a wall seen end-on lands far
+// behind it. It only takes the two or three rays beside it, which do hit the wall,
+// to be missing from one scan for the wall to look gone. Nothing raises the evidence
+// again, since no ray falls in those columns from there: a robot parked in line with
+// a facade took 35 cells off the buildings in 2 min 30 (3 Dec 2026).
 constexpr double kSeeThroughM = 30.0, kBlindM = 3.0;
 constexpr uint64_t kQuietScans = 4;
 // The local map only looks this far from the sensor, and this many scans back at most.
 constexpr double kLocalReachM = 16.0;
 constexpr size_t kLocalScansMost = 60;
-// True when the scan has returns clearly behind `point` (world frame) in its
-// direction, and none at its range: nothing stands there any more.
-static bool seen_through(const Frame& frame, const double* point) {
+// What the scan says of `point` (world frame): 1 when it has returns clearly behind it
+// in its direction and none at its range (nothing stands there any more), -1 when a
+// return lies at that place or in front of it, 0 when no ray went that way.
+static int seen_through(const Frame& frame, const double* point) {
     double delta[3], sensor[3] = {0, 0, 0};
     for (int i = 0; i < 3; ++i) delta[i] = point[i]-frame.origin[i];
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) sensor[i] += frame.rotation[j*3+i]*delta[j];
     int u, v;
     double range;
-    if (!projection(sensor, u, v, range)) return false;
+    if (!projection(sensor, u, v, range)) return 0;
     bool beyond = false;
     for (int dy = -1; dy <= 1; ++dy) {
         int y = v+dy;
@@ -408,11 +424,11 @@ static bool seen_through(const Frame& frame, const double* point) {
         for (int dx = -1; dx <= 1; ++dx) {
             float depth = frame.depth[y*kWidth+(u+dx+kWidth)%kWidth];
             if (!std::isfinite(depth)) continue;
-            if (depth < range+0.6) return false;   // something at, or in front of, that place
+            if (depth < range+0.6) return -1;      // something at, or in front of, that place
             beyond = true;
         }
     }
-    return beyond;
+    return beyond ? 1 : 0;
 }
 // Ground height of a column from one more scan (`mean` of its ground returns), `now`
 // seconds after the map began.
@@ -469,7 +485,7 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
     // Seconds since this map began, for the durations below: exact in a float whatever
     // the origin of the sensor's clock (a date in seconds only has 2 minutes of
     // resolution in a float).
-    float now = float(frame.stamp-cache.born);
+    float now = cache.clock = float(frame.stamp-cache.born);
     struct Sum { double z = 0; int n = 0; float top = NAN; int body = 0; int still = 0; double body_z = 0; float base = NAN; bool based = false; };
     std::unordered_map<int64_t, Sum> scan;
     std::vector<int64_t> keys(count);
@@ -508,18 +524,20 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
         const Sum& sum = entry.second;
         int change = sum.body >= 2 ? 3 : sum.body == 1 ? 1 : sum.n ? -1 : 0;
         cell.live = int8_t(std::clamp(int(cell.live)+change, 0, kObstacleMax));
-        if (sum.still) {
+        if (sum.body) {
             if (std::isnan(cell.since) || now < cell.last || now-cell.last > kRunGapS) cell.since = now;
             cell.last = now;
-            if (now-cell.since >= kStayS)
-                cell.obstacle = int8_t(std::min(int(cell.obstacle)+(sum.still >= 2 ? 3 : 1), kObstacleMax));
-        } else if (sum.n && !sum.body) {
+            float run = now-cell.since;
+            if (cell.obstacle > 0 || (run >= kStayS && sum.still) || run >= kStayLongS)
+                cell.obstacle = int8_t(std::min(int(cell.obstacle)+(sum.body >= 2 ? 3 : 1), kObstacleMax));
+        } else if (sum.n) {
             cell.obstacle = int8_t(std::max(int(cell.obstacle)-1, 0));
         }
         if (sum.body) {
             float mean = float(sum.body_z/sum.body);
             cell.body = std::isnan(cell.body) ? mean : 0.7f*cell.body+0.3f*mean;
             cell.hit = cache.frame;
+            cell.through = 0;
         }
         int dx = int32_t(entry.first >> 32)-cx, dy = int32_t(entry.first & 0xffffffffLL)-cy;
         if (std::abs(dx) <= local_reach && std::abs(dy) <= local_reach && (sum.n || sum.body))
@@ -540,14 +558,16 @@ static void update_elevation(Cache& cache, const double* points, int count, cons
         auto touched = scan.find(key);
         if (touched != scan.end() && touched->second.body) continue;
         bool blind = (dx*dx+dy*dy)*size*size < kBlindM*kBlindM;
-        if (!blind && cache.frame-cell.hit < kQuietScans) continue;
         double point[3] = {(cx+dx+.5)*size, (cy+dy+.5)*size, cell.body};
-        if (seen_through(frame, point)) {
-            cell.obstacle = int8_t(std::max(0, cell.obstacle-2));
-            cell.live = int8_t(std::max(0, cell.live-2));
-            cell.stamp = stamp;
-            if (std::abs(dx) <= local_reach && std::abs(dy) <= local_reach) local.cleared.push_back(key);
-        }
+        int verdict = seen_through(frame, point);
+        if (verdict < 0) cell.through = 0;
+        if (verdict <= 0) continue;
+        if (cell.through < 255) ++cell.through;
+        if (!blind && (cache.frame-cell.hit < kQuietScans || cell.through < kQuietScans)) continue;
+        cell.obstacle = int8_t(std::max(0, cell.obstacle-2));
+        cell.live = int8_t(std::max(0, cell.live-2));
+        cell.stamp = stamp;
+        if (std::abs(dx) <= local_reach && std::abs(dy) <= local_reach) local.cleared.push_back(key);
     }
     while (cache.recent.size() > kLocalScansMost) cache.recent.pop_front();
 }
@@ -812,7 +832,7 @@ extern "C" size_t elevation_columns(void* handle, float* output, size_t capacity
     size_t index = 0;
     for (const auto& entry : cache.elevation) {
         if (index >= capacity) break;
-        float* row = output+8*index++;
+        float* row = output+9*index++;
         row[0] = float(int32_t(entry.first >> 32));
         row[1] = float(int32_t(entry.first & 0xffffffffLL));
         row[2] = entry.second.ground;
@@ -821,6 +841,8 @@ extern "C" size_t elevation_columns(void* handle, float* output, size_t capacity
         row[5] = entry.second.top;
         row[6] = entry.second.stamp;
         row[7] = float(entry.second.live);
+        // How long ago this robot last found something standing there, in its own time.
+        row[8] = std::isnan(entry.second.last) ? INFINITY : std::max(0.0f, cache.clock-entry.second.last);
     }
     return index;
 }
@@ -958,12 +980,12 @@ extern "C" void cache_check(void* handle, const double* points, const uint8_t* g
 
 // Columns of another frame brought into this cache (a map moved after its robot
 // was realigned): metric x, y, ground, weight, evidence of what stays, top, stamp,
-// evidence of what stands there now.
+// evidence of what stands there now (and a ninth value that is not kept).
 extern "C" void elevation_import(void* handle, const float* rows, size_t count) {
     Cache& cache = *static_cast<Cache*>(handle);
     std::lock_guard<std::mutex> guard(cache.mutex);
     for (size_t i = 0; i < count; ++i) {
-        const float* row = rows+8*i;
+        const float* row = rows+9*i;
         Elevation& cell = cache.elevation[column_key(row[0], row[1], cache.elevation_cell)];
         cell.stamp = std::max(cell.stamp, row[6]);
         if (!std::isnan(row[2]) && row[3] > cell.weight) { cell.ground = row[2]; cell.weight = row[3]; }

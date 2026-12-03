@@ -16,7 +16,10 @@ terrain is nowhere steep. Printed every 20 s:
 - **free ground lost**: the share of the explored cells where a robot really has
   room to pass (clear of every fixed object by its radius and more) that the map
   does not give as free;
-- **around the robots**: the same three figures on what the robots drive on, their own
+- **fixed objects**: the other way round, what really stands there and the map does
+  not show. *Holes*: known cells inside a fixed object that are neither obstacle nor
+  slope (a wall with gaps); of which *free*: cells the map would send a robot through;
+- **around the robots**: the same figures on what the robots drive on, their own
   view within `local_radius_m` of each of them (exploration/explore.py, local_view).
 
 At the end, where the false obstacles are: on the way of what moves, on the trail
@@ -79,10 +82,17 @@ def judge(grid, scene, movers, config, near=None):
     room = known & (fixed > config['robot_radius_m']+config['safety_m']+grid.cell) & (moving > NEAR_MOVER_M)
     passable = (cls == explore.FREE) | (cls == explore.FRONTIER)
     lost = room & ~passable
-    return dict(x=x, y=y, false_obstacle=false_obstacle, false_steep=false_steep, lost=lost,
+    # The other way round: what really stands there and the map does not show. A cell
+    # inside a fixed object that is neither obstacle nor slope is a hole in it; one the
+    # map gives as free is a place it would send a robot through.
+    inside = fixed == 0
+    hole = inside & known & ~obstacle & ~steep
+    missed = inside & passable
+    return dict(x=x, y=y, false_obstacle=false_obstacle, false_steep=false_steep, lost=lost, hole=hole, missed=missed,
                 counts=dict(obstacle=int(obstacle.sum()), false_obstacle=int(false_obstacle.sum()),
                             steep=int(steep.sum()), false_steep=int(false_steep.sum()),
-                            room=int(room.sum()), lost=int(lost.sum())))
+                            room=int(room.sum()), lost=int(lost.sum()),
+                            hole=int(hole.sum()), missed=int(missed.sum())))
 
 
 def main(seconds, file, save):
@@ -133,8 +143,9 @@ def main(seconds, file, save):
             memory = int(subprocess.run(['ps', '-o', 'rss=', '-p', str(os.getpid())], capture_output=True, text=True).stdout or 0)/1024
             print(f"{now-started:5.0f} s · {memory:4.0f} Mo · {status['explored_m2']:5.0f} m² · {len(status['zones'])} zones · "
                   f"faux obstacles {c['false_obstacle']}/{c['obstacle']} · fausses pentes {c['false_steep']}/{c['steep']} · "
-                  f"sol libre perdu {100*c['lost']/max(c['room'], 1):.1f} % · autour des robots {v['false_obstacle']}/{v['obstacle']}, "
-                  f"{v['false_steep']}/{v['steep']}, {100*v['lost']/max(v['room'], 1):.1f} % · {robots}", flush=True)
+                  f"sol libre perdu {100*c['lost']/max(c['room'], 1):.1f} % · objets fixes : {c['hole']} trous dont {c['missed']} libres · "
+                  f"autour des robots {v['false_obstacle']}/{v['obstacle']}, "
+                  f"{v['false_steep']}/{v['steep']}, {100*v['lost']/max(v['room'], 1):.1f} %, {v['hole']} trous dont {v['missed']} libres · {robots}", flush=True)
             driven = {name: 0.0 for name in workers}
     finally:
         explorer.close()
@@ -153,6 +164,7 @@ def main(seconds, file, save):
     wrong = verdict['false_obstacle'] | verdict['false_steep']
     x, y = verdict['x'][wrong], verdict['y'][wrong]
     left = np.ones(len(x), dtype=bool)
+    print(f"\nObjets fixes à la fin : {verdict['counts']['hole']} cellules trouées, dont {verdict['counts']['missed']} données libres")
     print(f'\n{len(x)} cellules fausses (obstacle ou pente) à la fin :')
     if len(x):
         on_way = np.zeros(len(x), dtype=bool)
@@ -174,7 +186,7 @@ def main(seconds, file, save):
         np.savez_compressed(folder/'exploration.npz', cls=grid.cls, x0=grid.x0, y0=grid.y0, cell=grid.cell,
                             slope=grid.slope, score=grid.score, terrain=grid.terrain,
                             false_obstacle=verdict['false_obstacle'], false_steep=verdict['false_steep'],
-                            lost=verdict['lost'], **{f'trail_{name}': np.array(trail) for name, trail in trails.items()})
+                            lost=verdict['lost'], hole=verdict['hole'], missed=verdict['missed'], **{f'trail_{name}': np.array(trail) for name, trail in trails.items()})
         print(f'carte écrite dans {folder/"exploration.npz"}')
 
 

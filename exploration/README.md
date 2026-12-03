@@ -17,9 +17,10 @@ Deux questions, deux cartes.
 **Où aller ?** La **carte commune**, celle de toute la flotte, qui s'accumule et
 se garde : elle dit ce qui est exploré, où sont les frontières, et par où passer
 loin du robot. Elle ne retient que **ce qui reste** : le sol, et ce qui s'est tenu
-au même endroit deux secondes sans être jugé mobile
-([perception/README.md](../perception/README.md), § 2). Une voiture, un piéton ou
-un autre robot qui passe n'y laisse rien.
+au même endroit deux secondes ([perception/README.md](../perception/README.md), § 2).
+Ce qu'un robot voit tenir quelque part y figure aussi **tant qu'il le voit**
+(`standing_s`, 3 s après le dernier retour) : un mur est sur la carte au premier
+regard, une voiture qui passe y traîne trois secondes de sillage, puis plus rien.
 
 **Où puis-je rouler maintenant ?** La **vue du robot** : dans un rayon de
 `local_radius_m` (10 m) autour de lui, ce que disent ses `local_scans` (15) derniers
@@ -27,12 +28,14 @@ scans, et eux seuls.
 
 - Ce qui s'y tient compte **tout de suite**, quoi que ce soit (mobile ou non,
   autre robot compris), dès que deux de ces scans l'ont touché.
-- Ce que ces scans ne voient plus **n'existe plus** pour le robot, même si la carte
-  commune en a gardé une trace : rien ne s'y accumule.
+- Là où deux de ces scans ont vu le sol et aucun n'a rien trouvé dessus, **il n'y a
+  rien** pour le robot, même si la carte commune en a gardé une trace : rien ne
+  s'y accumule.
 - Les pentes viennent du sol vu par ces scans, là où ils en ont vu assez.
-- Là où ces scans ne voient rien (sous le robot, derrière un mur), et au-delà du
+- Ailleurs (sous le robot, derrière un mur, endroit à peine entrevu), et au-delà du
   rayon, la vue est la carte commune : un muret trop bas et trop proche pour le
-  lidar reste là où il a été vu de loin.
+  lidar reste là où il a été vu de loin, et un mur dont on voit le pied à chaque
+  scan mais la façade un scan sur trois reste un mur.
 
 Le trajet de chaque robot est cherché sur sa vue ; la page affiche la carte commune
 avec, autour de chaque robot, sa vue. `"local_radius_m": 0` revient à une seule
@@ -52,9 +55,11 @@ colonnes d'élévation de tous les robots recalés.
 
 - **Fusion** : la hauteur du sol est la moyenne pondérée par le nombre
   d'observations. Pour l'évidence d'obstacle, c'est le robot qui a **regardé la
-  colonne en dernier** qui compte : ce qu'un robot a vu il y a une minute ne tient
-  pas contre ce qu'un autre voit maintenant, et le robot en retard efface son
-  évidence périmée.
+  colonne en dernier et qui a un avis** qui compte : ce qu'un robot a vu il y a une
+  minute ne tient pas contre ce qu'un autre voit maintenant, et le robot en retard
+  efface son évidence périmée. Un robot a un avis quand quelque chose est là pour
+  lui (resté, ou vu à l'instant) ou quand il voit qu'il n'y a rien ; le simple
+  souvenir d'un objet entrevu n'efface pas ce qu'un autre a établi.
 - **Exploré** : le sol y a été observé au moins deux fois, ou un robot y est passé.
   Les trous étroits entre deux anneaux du LiDAR sont comblés ; le disque aveugle
   sous le robot (2,6 m) est supposé libre.
@@ -262,6 +267,7 @@ suivre) ; rien n'a encore roulé sur le vrai robot.
 | `patience_s` | 25 | temps sans progrès avant abandon d'une zone, ou d'un point donné à la main |
 | `goto_tolerance_m` | 0,4 | distance à laquelle un robot envoyé à la main s'arrête de son point |
 | `local_scans`, `local_radius_m` | 15 ; 10 | vue de chaque robot : nombre de ses derniers scans qui la font, et rayon autour de lui ; rayon 0 : la carte commune seule |
+| `standing_s` | 3 | carte commune : ce qu'un robot a vu tenir quelque part y figure ce temps-là après son dernier retour ; ensuite seul ce qui est resté 2 s est gardé |
 | `recheck_s` | 20 | période de comparaison des cartes entre robots |
 | `autostart` | non | part sans attendre le bouton (démo) |
 
