@@ -171,15 +171,29 @@ class SharedMapTests(unittest.TestCase):
 class MarginTests(unittest.TestCase):
     config = dict(explore.DEFAULTS)
 
-    def test_the_patrol_keeps_its_circles_10_cm_from_obstacles(self):
-        """0.45 m circles (they cover the steered front wheels) plus 0.10 m: the margin of
-        0.25 m kept it out of gaps it fits through (operator, 3 Dec 2026)."""
-        patrol = robot_body(model('hunter_2'), self.config)
-        self.assertAlmostEqual(explore.keep_out_m(patrol), 0.55)
+    def test_the_hunter_keeps_its_circles_10_cm_from_obstacles_the_patrol_5(self):
+        """0.40 m circles (the chassis, wheels straight) plus the safety distance: 0.10 m
+        for the model, 0.05 m in the Patrol's own entry (operator, 3 Dec 2026: 0.55 m kept
+        it out of places it fits in)."""
+        hunter = robot_body(model('hunter_2'), self.config)
+        self.assertAlmostEqual(explore.keep_out_m(hunter), 0.50)
+        scene = load_scene(BODIES_FILE.parent / 'robots.patrol.json')
+        patrol = robot_body(scene['robots'][0], self.config)
+        self.assertAlmostEqual(explore.keep_out_m(patrol), 0.45)
+
+    def test_the_circles_of_the_hunter_cover_its_chassis(self):
+        """Every point of the outline of the chassis (0.98 m by 0.745 m, wheels straight)
+        lies inside one of the circles."""
+        hunter = model('hunter_2')
+        rear = hunter['axle_to_centre_m'] - 0.98 / 2
+        half_width = hunter['width_m'] / 2
+        for along in np.arange(rear, rear + 0.98 + 1e-9, 0.01):
+            nearest = min(abs(along - centre) for centre in hunter['body_circles_m'])
+            self.assertLessEqual(math.hypot(nearest, half_width), hunter['body_radius_m'] + 1e-9)
 
     def test_a_gap_between_two_posts_the_old_margin_closed(self):
         """Two posts on either side of a cell, 0.56 m from its centre: free for circles
-        kept 0.55 m away, not for the 0.70 m of before."""
+        kept 0.50 m away, not with the 0.25 m of safety of before (0.65 m)."""
         def posts(x, y):
             first = (np.abs(x - 0.375) < 0.1) & (np.abs(y - 0.625) < 0.1)
             second = (np.abs(x + 0.125) < 0.1) & (np.abs(y + 0.375) < 0.1)
@@ -324,7 +338,8 @@ class ModelFileTests(unittest.TestCase):
         scene_file = BODIES_FILE.parent / 'robots.patrol.json'
         patrol = load_scene(scene_file)['robots'][0]
         self.assertEqual(patrol['steering'], 'ackermann')
-        self.assertEqual(patrol['body_circles_m'], [0.0, 0.325, 0.65])
+        self.assertEqual(patrol['body_circles_m'], [-0.02, 0.21, 0.44, 0.67])
+        self.assertEqual(patrol['safety_m'], 0.05)
         self.assertEqual(patrol['height_m'], 1.3)
 
 

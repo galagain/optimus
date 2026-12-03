@@ -312,8 +312,10 @@ Ce qui a été vu sur le vrai robot :
     exemple entre un autre robot garé et le garde-corps vitré du hall. Depuis le 3 déc. 2026,
     0,10 m de sécurité (gabarit `hunter_2`) : sur la carte réelle de ce jour-là, 43 % de
     terrain libre en plus (28 → 40 m²). Le couloir surveillé devant lui suit sa largeur
-    (0,47 m de chaque côté au lieu de 0,55). Dans une allée droite, les cases de 25 cm
-    demandent encore 1,25 m entre les cases d'obstacle ;
+    (0,47 m de chaque côté au lieu de 0,55). Le même jour, plus tard : quatre cercles de
+    0,40 m et 0,05 m de sécurité sur le Patrol (obstacles tenus à 0,45 m, couloir de 0,42 m
+    de chaque côté), pour une allée de 1,0 m entre obstacles au lieu de 1,25 m ; les roues
+    avant braquées à fond n'ont alors plus de marge (`exploration/README.md`) ;
   - les retours à moins de 1 m du lidar sont ignorés (`min_range_m`, le corps du robot) :
     rien n'est vu à moins de 0,25 m devant le pare-chocs, de 0,8 m derrière, de 0,6 m sur
     les côtés ; et un objet plus bas que 0,74 m − 0,27 × sa distance au lidar passe sous
