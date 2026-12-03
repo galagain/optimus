@@ -173,13 +173,22 @@ def ground_pool(workers):
                                mp_context=multiprocessing.get_context('spawn'))
 
 
+SCAN_AGE_MAX_S = 0.5     # a scan that waited longer gives way to the next one, when there is one
+IN_FLIGHT_MOST = 3       # scans of one robot having their ground computed at the same time
+
+
 class RobotWorker:
     def __init__(self, config, pool, lookup=None):
         self.config = config
         self.lookup = lookup
         self.source = None   # set by the server when the transport can also command the robot
         self.pool = pool
-        self.queue = queue.Queue()  # No sampling or newest-frame replacement.
+        # Every scan is processed while the machine keeps up. When it does not, a scan
+        # that has waited more than `scan_age_max_s` gives way to the newer one behind
+        # it: a robot must drive on what its LiDAR sees now, not seconds ago.
+        self.queue = queue.Queue()
+        age = config.get('scan_age_max_s', SCAN_AGE_MAX_S)
+        self.scan_age_max = float(age) if age else None      # null or 0: every scan, however late
         self.state_lock = threading.Lock()
         self.cache_lock = threading.Lock()
         self.cache = SpatialCache(config)
@@ -216,7 +225,7 @@ class RobotWorker:
         self.map_epoch = 0
         self.elevation_bytes = b''
         self.metrics = dict(received_scans=0, processed_scans=0, tf_errors=0, held_scans=0,
-            processing_errors=0, reset_scans=0, received_points=0, processed_points=0,
+            processing_errors=0, reset_scans=0, late_scans=0, received_points=0, processed_points=0,
             scan_points=0, map_points=0, invalid_points=0, processing_ms=0,
             ground_ms=0, cache_ms=0, latency_ms=0, input_hz=0, processed_hz=0,
             evaluated_points=0, active_tiles=0, total_tiles=0, window_scans=0, window_s=0,
@@ -397,14 +406,24 @@ class RobotWorker:
             self.metrics[counter] += 1
             self.error = str(error)[:250]
 
+    def late(self, received):
+        return self.scan_age_max is not None and time.monotonic()-received > self.scan_age_max
+
+    def skip(self):
+        with self.state_lock:
+            self.metrics['late_scans'] += 1
+
     def run(self):
         pending = None
         futures = deque()
         while self.running:
             self.reset_cache_if_needed()
-            if pending is None and len(futures) < 8:
+            if pending is None and len(futures) < IN_FLIGHT_MOST:
                 try:
                     pending = self.queue.get_nowait()
+                    while self.late(pending[2]) and not self.queue.empty():
+                        self.skip()
+                        pending = self.queue.get_nowait()
                 except queue.Empty:
                     pass
             if pending is not None:
@@ -429,6 +448,9 @@ class RobotWorker:
                 future, epoch, data, received, raw_count = futures.popleft()
                 if epoch != self.epoch:
                     self.fail('reset_scans', 'Résultat antérieur au reset d’odométrie')
+                    continue
+                if self.late(received) and futures and futures[0][0].done():
+                    self.skip()         # the next scan is ready too: this one is history
                     continue
                 try:
                     ground, ground_ms = future.result()
@@ -562,7 +584,7 @@ class RobotWorker:
                 metrics['processed_hz'] = round(sum(s[2] for s in self.rate_window)/duration,2)
             metrics['pending_scans'] = (metrics['received_scans']-metrics['processed_scans']
                 -metrics['tf_errors']-metrics['processing_errors']-metrics['reset_scans']
-                -metrics['held_scans'])
+                -metrics['held_scans']-metrics['late_scans'])
             age = None if self.source_received_at is None else round(now-self.source_received_at,2)
             notice = self.notice[0] if self.notice and now-self.notice[1] < 20 else None
             shift, turn, lift = describe(self.frame)

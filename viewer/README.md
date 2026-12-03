@@ -120,10 +120,16 @@ sur les points du lidar que la caméra voit. Sources :
 
 ## Le traitement d'un robot (`stream_worker.py`)
 
-Aucun scan n'est écarté ni remplacé par un plus récent : chaque scan reçu est
-compté, et finit traité, en erreur ou retenu.
+Chaque scan reçu est compté, et finit traité, en erreur, retenu, ou écarté parce
+qu'il a trop attendu (étape 1).
 
 1. **Réception** : la source appelle `receive(scan)` ; le scan attend dans une file.
+   Tant que la machine suit, tous les scans sont traités. Quand elle ne suit plus,
+   un scan qui a attendu plus de `scan_age_max_s` (0,5 s) cède sa place au suivant,
+   s'il y en a un : il est compté écarté (`late_scans`). Le retard reste ainsi borné —
+   sans cela la file grossissait sans fin sur une machine chargée (20 s de retard
+   mesurées le 3 déc. 2026), et les robots s'arrêtaient, LiDAR jugé muet.
+   `"scan_age_max_s": null` garde tous les scans, quel que soit leur retard (rejeu).
 2. **Pose** : `transform()` demande à la source la pose du capteur à l'instant du
    scan, puis applique le recalage du robot (`alignment`) et les corrections de
    repère trouvées depuis. Sans pose au bout de 4 s, le scan est compté en erreur.

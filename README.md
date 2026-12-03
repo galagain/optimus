@@ -134,6 +134,7 @@ Par robot, l'essentiel :
 | `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
 | `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
 | `camera` | active la caméra à la demande. Robot Zenoh : `true` (Scout et Husky dans Isaac Sim). Robot ROS : `{"image_topic", "info_topic", "lidar_calibration", "image_delay_s"}` (le Patrol, voir [sources/README.md](sources/README.md)) |
+| `scan_age_max_s` | sur une machine qui ne suit plus, un scan qui a attendu plus longtemps que cela (0,5 s) cède sa place au suivant : le robot roule sur ce que son lidar voit maintenant. `null` : tous les scans sont traités, quel que soit leur retard |
 | `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
