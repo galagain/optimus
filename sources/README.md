@@ -100,6 +100,12 @@ Mesuré en simulation (deux Optimus sur un PC, 3 déc. 2026) : un robot posé av
 4° d'erreur de ruban est recalé à 8 cm et 0,2° en 15 s, cartes concordantes à 86 % ;
 5 800 colonnes en vue font 34 Ko compressés toutes les 2 s.
 
+Sur le Patrol réel à l'arrêt, par son WiFi (3 déc. 2026) : 53 Ko pour la carte entière
+(6 256 colonnes), puis 37 Ko toutes les 2 s (4 400 colonnes en vue, 0,15 Mbit/s), 0,3 à
+0,5 s par requête. Les deux robots réels reçus ensemble sur un PC : 10 400 colonnes du
+Patrol, 6 500 du Scout à 2 nuages par seconde, une carte commune de 10 600 cases en 50 ms.
+Ils n'étaient pas côte à côte : le placement `beside` sur les vrais robots reste à essayer.
+
 **La simulation Isaac** (état de décembre 2026) : deux robots, `scout/…` et
 `husky/…`, un repère commun `world` dans le `tf_static` global, des nuages à
 environ 5 Hz. Elle tourne à 0,2 × le temps réel et **garde la dernière commande de
