@@ -17,7 +17,7 @@ Lancement : `python3 -m viewer.server [fichier de configuration]`, depuis la rac
 ## Le serveur (`server.py`)
 
 **Scènes.** Le serveur montre une scène à la fois : `live` (les robots de
-`robots.json`), `demo` (le quartier de `robots.demo.json`) ou `camp` (le bivouac
+`robots.json`), `irl` (les robots physiques de `robots.irl.json`, conduits lentement et seulement sur ordre), `demo` (le quartier de `robots.demo.json`) ou `camp` (le bivouac
 de `robots.camp.json`). `POST /api/scene` passe de l'une à l'autre sans relancer : les robots que le programme conduisait sont
 arrêtés, les threads de l'ancienne scène terminés et ses cartes libérées, puis la
 nouvelle démarre.
@@ -35,7 +35,13 @@ nouvelle démarre.
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe) |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
-| `POST /api/scene` | `{"scene": "live" \| "demo" \| "camp"}` |
+| `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
+| `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
+| `GET /api/assistant/models` | Modèles auxquels la clé donne accès : `{chat, stt, tts}` |
+| `POST /api/assistant/settings` | `{key, chat_model, stt_model, tts_model, voice, speak}` ; la clé seulement depuis la machine du site |
+| `POST /api/assistant/message` | `{text, history}` → `{reply, actions: [{tool, arguments, ok, result}]}` : la phrase devient des ordres |
+| `POST /api/assistant/transcribe` | L'enregistrement en corps de requête (`Content-Type: audio/…`) → `{text}` |
+| `POST /api/assistant/speech` | `{text}` → MP3 |
 
 Classes des points : 0 indéterminé, 1 sol, 2 statique, 3 dynamique. Les en-têtes
 `X-Version` et `X-Epoch` disent à la page si ce qu'elle a est encore à jour.

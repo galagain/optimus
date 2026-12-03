@@ -667,6 +667,7 @@ function draw() {
   $('count').textContent = points ? `${number(points)} points` : '';
   $('empty').hidden = visible.length > 0;
   $('legend').hidden = mode !== 'classes';
+  $('semantic-legend').hidden = mode !== 'semantic';
   $('legend-explore').hidden = mode !== 'explore';
   $('legend-rgb').hidden = mode !== 'rgb';
   if (mode === 'rgb') {
@@ -981,6 +982,8 @@ function refresh() {
   const button = $('explore');
   button.hidden = !mission?.available || spectator;
   $('reset').hidden = spectator;      // only the machine that runs the viewer commands
+  $('talk').parentElement.hidden = spectator;        // the assistant gives orders: not for a spectator (assistant.js)
+  if (spectator) $('assistant').hidden = true;
   button.parentElement.hidden = button.hidden;      // no empty group, no stray separator
   $('title').title = spectator ? 'Afficher ou masquer les robots — vous êtes spectateur, en lecture seule' : 'Afficher ou masquer les robots';
   if (mission?.available) {

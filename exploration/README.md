@@ -72,6 +72,17 @@ balaye. Une zone à explorer qui apparaît (une frontière découverte en chemin
 reprend la priorité. Un carré que le robot n'arrive pas à approcher est laissé
 pour un tour suivant.
 
+**Ordres pour un seul robot** (donnés par l'assistant, [assistant/](../assistant/README.md)).
+`park(robot)` l'arrête où il est, quoi que fassent les autres ; `explore(robot)` le met
+en exploration (si la flotte n'explorait pas, les autres restent à l'arrêt) ;
+`step(robot, distance_m, turn_deg)` lui fait faire un petit déplacement depuis où il est :
+la rotation d'abord, puis la ligne droite (négative : en marche arrière), 5 m et 360° au
+plus, à 0,4 m/s au plus. Ce déplacement se mesure sur l'odométrie du robot et n'est pas
+planifié sur la carte : seul le scan en direct l'arrête devant un obstacle, et il est
+abandonné s'il n'a pas pu finir en 45 s. Avec `then`, il s'ajoute à la suite de celui en
+cours. Un robot voiture ne tourne pas sur place : la rotation lui est refusée. Après un
+`step` ou un `park`, le robot attend un ordre (« À l'arrêt — attend un ordre »).
+
 **Ordre à la main** (`goto`, un robot choisi puis un clic sur la carte). Le robot
 quitte le partage des zones et des rondes — les autres continuent sans lui — et
 va à la cellule atteignable la plus proche du point demandé : le point lui-même

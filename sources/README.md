@@ -58,6 +58,20 @@ vitesse reçue**. Sa configuration change parfois (adresse, noms de repères, to
 routés) : en cas de robot muet, lister les topics du pont avant de chercher
 ailleurs — jamais avec un abonnement à `**`, qui tire aussi les images.
 
+**Robots physiques** (`robots.irl.json`). Le Scout publie sous `scout/…` : le nuage
+de l'Ouster (`scout/ouster/points`, repère `os_lidar`), deux odométries du même
+lien `odom → base_link` — celle des roues (`scout/tf`, `scout/odom`) et celle du
+LiDAR-inertiel rko_lio (`tf` global, `scout/rko_lio/odom`) — et un `tf_static`
+global. La configuration ne lit que la seconde (`"tf_topic": "/tf"`,
+`"odom_topic": "rko_lio/odom"`) : mélanger les deux ferait trembler la carte.
+`"min_range_m": 0.7` (valable pour toute source) écarte les retours à moins de
+70 cm du capteur : l'Ouster voit le châssis et le mât du robot (près de 3 000
+points par scan, tous à moins de 0,6 m), qui encerclaient le robot d'obstacles
+sur la carte d'exploration. `reset_topic` (`rko_lio/reset_count`) efface la carte quand l'odométrie repart de
+zéro, comme en ROS. `endpoint` peut être une liste de routeurs à essayer : ceux du réseau sont reliés
+entre eux, et leurs adresses changent. Les commandes partent sur `scout/cmd_vel` (le robot écoute aussi
+`scout/cmd_vel_stamped`) ; sans `cmd_vel_topic`, rien n'est publié vers le robot.
+
 ## ROS 2 (`ros_source.py`)
 
 Importé seulement si un robot l'utilise, donc seulement dans un conteneur ROS :

@@ -14,6 +14,9 @@ autour d'un poste pour signaler qui s'en approche.
   voiture (le Patrol), des trajets qui respectent son rayon de braquage, marche
   arrière comprise.
 - **Diriger** : un clic sur un robot, un clic sur la carte, et il y va.
+- **Parler** : « Optimus, fais avancer le scout d'un mètre », « lance Alpha en
+  exploration » — un assistant (OpenAI) transforme la phrase, dite ou écrite, en
+  ordres pour les robots, et répond à voix haute.
 - **Surveiller** : des rondes dans un rayon donné autour d'un poste ; les
   personnes vues par les robots deviennent des contacts, identifiés comme alliés
   ou ennemis, avec une alerte quand un ennemi entre dans le cercle intérieur.
@@ -30,15 +33,24 @@ python3 tools/install_dependencies.py    # une fois : SciPy et Zenoh dans vendor
 ./run_local.sh robots.demo.json          # démo 1, le quartier, sans robot : http://localhost:8091
 ./run_local.sh robots.camp.json          # démo 2, le bivouac en forêt
 ./run_local.sh robots.demo.car.json      # démo 1 avec des robots voiture (Hybrid A*, marche arrière)
+./run_local.sh robots.irl.json           # les robots physiques : http://localhost:8092
 ./run_local.sh                           # les robots de robots.json : http://localhost:8090
 PORT=8091 ./run_local.sh                 # idem sur un autre port
 ./start.sh                               # dans le conteneur ROS 2, pour les robots reçus par ROS
 ```
 
 `run_local.sh` compile le module natif au besoin, puis lance `python3 -m
-viewer.server`. Trois boutons de la page passent d'une scène à l'autre sans
+viewer.server`. Quatre boutons de la page passent d'une scène à l'autre sans
 relancer : les robots en direct (ici **Isaac Sim**, le nom donné par `"label"`
-dans `robots.json`), **Démo 1** et **Démo 2**.
+dans `robots.json`), **IRL**, **Démo 1** et **Démo 2**.
+
+**IRL** montre les robots physiques de `robots.irl.json`, reçus par Zenoh : le
+LiDAR en direct et la carte. Ils ne bougent que sur ordre — **Explorer**, ou un
+clic sur un robot puis sur la carte — et lentement (`"exploration"` : 0,3 m/s,
+0,5 rad/s, 20 m autour du départ). Retirer `cmd_vel_topic` et `explore` d'un
+robot le remet en lecture seule. Attention : les routeurs Zenoh du réseau sont
+reliés entre eux, donc une commande publiée sur `scout/cmd_vel` atteint tout ce
+qui écoute cette clé, simulateur comme robot physique.
 
 ## Organisation
 
@@ -49,6 +61,7 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [viewer/](viewer/) | Le serveur HTTP, le traitement de chaque robot, la page web | [viewer/README.md](viewer/README.md) |
 | [perception/](perception/) | Du scan à la carte : sol, dynamique, élévation, objets, cohérence, caméra | [perception/README.md](perception/README.md) |
 | [sources/](sources/) | D'où viennent les scans : ROS 2, Zenoh, monde simulé de la démo | [sources/README.md](sources/README.md) |
+| [assistant/](assistant/) | Optimus, l'assistant à qui l'on parle : OpenAI, outils, réglages | [assistant/README.md](assistant/README.md) |
 | [exploration/](exploration/) | Carte de traversabilité, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
 | [surveillance/](surveillance/) | Garde d'un poste : contacts de la flotte, alliés et ennemis, alerte | [surveillance/README.md](surveillance/README.md) |
 | [tools/](tools/) | Outils en ligne de commande : dépendances, enregistrement, évaluation, vidéo | [tools/README.md](tools/README.md) |
@@ -58,6 +71,8 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 À la racine : `robots.json` (les robots en direct), `robots.demo.json` (démo 1, le
 quartier), `robots.demo.car.json` (la démo 1 avec des robots voiture),
 `robots.camp.json` (démo 2, le bivouac), `robots.patrol.json` (le Patrol), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
+À la racine : `robots.json` (les robots en direct), `robots.irl.json` (les robots physiques), `robots.demo.json` (démo 1, le
+quartier), `robots.camp.json` (démo 2, le bivouac), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
 dépendances de `vendor/`).
 
 ## Comment ça marche
@@ -128,9 +143,9 @@ décrits dans [perception/README.md](perception/README.md).
 
 - **Optimus** (en haut à gauche) : affiche ou masque la liste des robots. Chaque
   carte montre le scan en direct du robot et sa tâche ; un clic la suit.
-- **Barre du bas** : Isaac Sim / Démo 1 / Démo 2 · Explorer / Arrêter · couleurs
-  (Classes, Élévation, Exploration, RGB, Visualisation sémantique, Robots) · recentrer, exporter en PLY,
-  réinitialiser la carte.
+- En bas, choisissez la scène **Isaac Sim**, **IRL**, **Démo 1** ou **Démo 2**.
+- La rangée juste au-dessus regroupe **Explorer / Arrêter**, **Vocal** et les modes d’affichage de la carte.
+- En haut, la légende suit l’affichage choisi. Les boutons à sa droite permettent de recentrer la carte, de l’exporter en PLY et de la réinitialiser.
 - **Mini-carte** (en haut à droite) : tout le terrain vu de dessus ; un clic y
   centre la vue. **m² explorés** en bas à gauche.
 - **Envoyer un robot à un point** : un clic sur un robot — sur la carte, ou sur sa

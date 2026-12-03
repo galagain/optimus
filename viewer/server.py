@@ -13,8 +13,9 @@ and no camera picture.
 The semantic view (POST /api/semantic) runs a neural network on the processor of this
 machine at each request: it is for those who may command, never for a spectator.
 
-Three scenes, switched while running (POST /api/scene): "live", the robots of
-robots.json; "demo", the synthetic district of robots.demo.json; "camp", the
+Four scenes, switched while running (POST /api/scene): "live", the robots of
+robots.json; "irl", the physical robots of robots.irl.json, driven slowly and only
+on request; "demo", the synthetic district of robots.demo.json; "camp", the
 watch around a tent in a forest of robots.camp.json."""
 import functools
 import gzip
@@ -28,6 +29,8 @@ import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import project
+from assistant.agent import Assistant
+from assistant.openai_client import OpenAIError
 from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
@@ -35,8 +38,9 @@ from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
 WEB = Path(__file__).parent / 'web'    # the page
-SCENES = dict(live='robots.json', demo='robots.demo.json', camp='robots.camp.json')   # scene -> configuration file
+SCENES = dict(live='robots.json', irl='robots.irl.json', demo='robots.demo.json', camp='robots.camp.json')   # scene -> configuration file
 LABELS = dict(live=('Direct', 'Les robots en direct'),
+              irl=('IRL', 'Les robots physiques, en direct — ils ne bougent que sur ordre'),
               demo=('Démo 1', 'Démo 1 — un quartier simulé, trois robots l’explorent ; rien n’est envoyé aux vrais robots'),
               camp=('Démo 2', 'Démo 2 — un bivouac en forêt : trois robots font des rondes à 50 m autour de la tente '
                               'et repèrent qui s’en approche ; rien n’est envoyé aux vrais robots'))
@@ -150,6 +154,13 @@ def switch_scene(name):
         return True
 
 
+# The assistant one talks to (assistant/agent.py): it gives orders to the robots of the
+# scene being shown, through the exploration, as the buttons of the page do.
+ASSISTANT = Assistant(ROOT/'.env.assistant', lambda: (WORKERS, EXPLORER, SCENE, SCENE_LIST), switch_scene,
+                      env=(ROOT/'.env', ROOT.parent/'.env'))
+AUDIO_MOST = 8 << 20       # bytes of one recording (a minute of speech is well under 1 MB)
+
+
 class Handler(BaseHTTPRequestHandler):
     def local(self):
         """The request comes from the machine that runs the viewer: over the loopback,
@@ -226,7 +237,19 @@ class Handler(BaseHTTPRequestHandler):
             headers['X-Version'] = str(version)
             headers['X-Epoch'] = str(epoch)
             content_type = 'application/octet-stream'
-        elif path in ('/', '/app.js', '/style.css', '/cloud_renderer.js'):
+        elif path in ('/api/assistant', '/api/assistant/models'):
+            # Settings of the assistant (the key itself never leaves this machine) and the
+            # models its key may use. For those who may command only.
+            if not self.may_command():
+                self.send_error(403)
+                return
+            try:
+                answer = ASSISTANT.public() if path == '/api/assistant' else ASSISTANT.models()
+            except OpenAIError as error:
+                answer = dict(error=str(error))
+            data = json.dumps(answer).encode()
+            content_type = 'application/json; charset=utf-8'
+        elif path in ('/', '/app.js', '/assistant.js', '/style.css', '/cloud_renderer.js'):
             name = 'index.html' if path == '/' else path[1:]
             data = (WEB / name).read_bytes()
             content_type = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
@@ -258,10 +281,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """/api/explore {"action": "start" | "stop" | "reset"}, {"action": "goto", "robot": id, "x": m, "y": m},
-        {"action": "release", "robot": id}, /api/scene {"scene": "live" | "demo" | "camp"} and
+        {"action": "release", "robot": id}, /api/scene {"scene": "live" | "irl" | "demo" | "camp"} and
         /api/semantic {"robot": id, "since": revision the page has}.
         Only from the machine that runs the viewer, or from an operator's address."""
         path = self.path.split('?')[0]
+        if path.startswith('/api/assistant/'):
+            return self.assistant_request(path)
         if path not in ('/api/explore', '/api/scene', '/api/semantic'):
             self.send_error(404)
             return
@@ -308,6 +333,61 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def assistant_request(self, path):
+        """POST /api/assistant/settings {key, chat_model, stt_model, tts_model, voice, speak, language},
+        /api/assistant/message {text, history} -> {reply, actions},
+        /api/assistant/transcribe (the recording as the body, Content-Type audio/...) -> {text},
+        /api/assistant/speech {text} -> MP3. For those who may command; the API key can
+        only be set from the machine that runs the viewer (it would cross the network in clear)."""
+        if not self.may_command():
+            self.send_error(403, 'Only the machine running the viewer or an operator may command')
+            return
+        kind = self.headers.get('Content-Type', '').split(';')[0].strip()
+        audio = path == '/api/assistant/transcribe'
+        # Neither JSON nor audio can be sent here by a page of another site without a
+        # preflight we never grant.
+        if (not kind.startswith('audio/')) if audio else kind != 'application/json':
+            self.send_error(415)
+            return
+        length = int(self.headers.get('Content-Length', 0))
+        if length > (AUDIO_MOST if audio else 65536):
+            self.send_error(413)
+            return
+        content_type, status = 'application/json; charset=utf-8', 200
+        try:
+            payload = self.rfile.read(length)
+            if audio:
+                data = json.dumps(dict(text=ASSISTANT.transcribe(payload, kind))).encode()
+            else:
+                body = json.loads(payload or b'{}')
+                if path == '/api/assistant/settings':
+                    if 'key' in body and not self.local():
+                        self.send_error(403, 'The API key can only be set on the machine running the viewer')
+                        return
+                    data = json.dumps(ASSISTANT.update(body)).encode()
+                elif path == '/api/assistant/message':
+                    data = json.dumps(ASSISTANT.message(str(body['text']), body.get('history') or ())).encode()
+                elif path == '/api/assistant/speech':
+                    data, content_type = ASSISTANT.speech(str(body['text'])), 'audio/mpeg'
+                else:
+                    self.send_error(404)
+                    return
+        except OpenAIError as error:
+            data, status = json.dumps(dict(error=str(error))).encode(), 502
+            content_type = 'application/json; charset=utf-8'
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send_error(400)
+            return
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def semantic_response(self, worker, camera, since):
         """Answer of /api/semantic: UTF-8 JSON (state, legend, the mask as an indexed

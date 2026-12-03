@@ -35,6 +35,7 @@ Nothing moves unless a robot has `"explore": true` in robots.json, its source ca
 be commanded, and either exploration has been started or the robot has been sent
 somewhere by hand (POST /api/explore).
 """
+import json
 import math
 import threading
 import time
@@ -114,6 +115,13 @@ DYNAMIC_CLASS = 3                # class of a moving point in a scan (viewer/REA
 BODY_LOW_M = 0.2                 # returns between these heights above the ground are in
 BODY_HIGH_M = 1.3                # the way of a robot body
 GROUND_CLASS = 1                 # class of a ground point in a scan (viewer/README.md)
+STEP_MOST_M = 5.0                # a short move by hand (Explorer.step) goes this far at most...
+STEP_MOST_DEG = 360.0            # ... and turns this much at most
+STEP_SPEED_MPS = 0.4             # its speed, when the fleet's own is higher
+STEP_DONE_M = 0.03               # it is over this close to the distance asked for...
+STEP_TURN_DONE_RAD = 0.04        # ... and its turn this close to the angle (about 2°)
+STEP_TURN_LEAST_RPS = 0.25       # slower than this, a robot does not turn at all
+STEP_PATIENCE_S = 45.0           # wall time after which a move that cannot end is dropped
 
 
 def moving_in_the_way(objects, pose, direction, fleet):
@@ -551,7 +559,8 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             nopose='Position perdue — arrêt', arrived='Zone atteinte',
             enclosed='Aucun passage — attend que la voie se dégage',
             reached='Point atteint — attend un ordre', nearest='Au plus près du point demandé',
-            unreachable='Point inaccessible — attend un ordre')
+            unreachable='Point inaccessible — attend un ordre',
+            parked='À l’arrêt — attend un ordre', step='Exécute un déplacement')
 
 
 class Task:
@@ -571,6 +580,7 @@ class Task:
         self.kind = 'explore'     # what the goal is: a zone to 'explore', a square of the 'patrol',
                                   # or the point it was told to 'goto'
         self.manual = None        # the order given by hand, if any: one dict per order (Explorer.goto)
+        self.step = None          # a short move asked for by hand: turn by an angle, then advance (Explorer.step)
         self.command = (0.0, 0.0)
         self.driver_status = None
         self.turning = False
@@ -599,7 +609,10 @@ class Task:
                 text = (f'Va au point · {self.remaining:.0f} m' if self.kind == 'goto'
                         else f'Ronde · point à {self.remaining:.0f} m' if self.kind == 'patrol'
                         else f'Explore · zone à {self.remaining:.0f} m')
-            order = self.manual
+            order, step = self.manual, self.step
+            if step:
+                status = self.driver_status or 'step'
+                text = TEXT[status] if status != 'step' else step['text']
             return dict(status=status, kind=self.kind, text=text, goal=self.goal, path=self.path,
                         remaining=round(self.remaining, 1), v=round(self.command[0], 2),
                         w=round(self.command[1], 2), manual=order['target'] if order else None)
@@ -638,7 +651,8 @@ class Explorer:
         for task in self.tasks.values():
             key = getattr(task.worker.source, 'command_key', None)
             if key:
-                targets.setdefault(task.worker.config['endpoint'], []).append(key)
+                endpoint = task.worker.config['endpoint']     # one router, or a list of them to try
+                targets.setdefault(json.dumps(endpoint if isinstance(endpoint, list) else [endpoint]), []).append(key)
         self.deadman = Deadman(targets)
         self.running = True
         self.threads = [threading.Thread(target=self.plan_loop, daemon=True),
@@ -653,7 +667,7 @@ class Explorer:
         if not self.tasks:
             return False
         for task in self.tasks.values():
-            task.manual = None
+            task.manual = task.step = None
         with self.lock:
             self.active = True
         self.wake.set()
@@ -664,7 +678,7 @@ class Explorer:
         with self.lock:
             self.active = False
         for task in self.tasks.values():
-            task.manual = None
+            task.manual = task.step = None
             task.set_plan('paused')
             task.silent = 15
             task.follower = None      # a car sets off again on a route from where it stands
@@ -687,10 +701,75 @@ class Explorer:
             z = pose[2] if pose else 0.0
         # goal: the cell being driven to, as (x, y); best: (closest approach, robot time
         # it was reached); held: why the robot now stays put, once it does.
+        task.step = None
         task.manual = dict(point=(x, y), target=[round(x, 2), round(y, 2), round(z, 2)],
                            goal=None, best=None, held=None)
         task.follower = None      # a car drives to the point on a route made for it
         self.wake.set()
+        return True
+
+    def park(self, robot):
+        """Stop one robot where it stands, whatever the others do: it stays there until
+        it is told otherwise (a point, a move, `explore`, `release`, `start`)."""
+        task = self.tasks.get(robot)
+        if task is None:
+            return False
+        pose = task.worker.pose
+        task.step = None
+        task.manual = dict(point=tuple(pose[:2]) if pose else (0.0, 0.0), target=None,
+                           goal=None, best=None, held='parked')
+        task.follower = None
+        task.set_plan('parked')   # now: the driver must not follow the old path until the next plan
+        task.silent = 15
+        self.wake.set()
+        return True
+
+    def explore(self, robot):
+        """Exploration for one robot. The others carry on with what they were doing: if
+        the fleet was not exploring, they stay where they are (`park`)."""
+        task = self.tasks.get(robot)
+        if task is None:
+            return False
+        if not self.active:
+            for other in self.tasks.values():
+                if other is not task and other.manual is None and other.step is None:
+                    self.park(other.id)
+        task.manual = task.step = None
+        task.arrived, task.best = 0, None
+        task.follower = None
+        with self.lock:
+            self.active = True
+        self.wake.set()
+        return True
+
+    def step(self, robot, distance_m=0.0, turn_deg=0.0, then=False):
+        """A short move by hand, from where the robot stands: turn by `turn_deg` (positive
+        to the left), then drive `distance_m` straight (negative: backwards). Measured on
+        the robot's own odometry, not planned on the map: the live scan alone stops it in
+        front of something. Afterwards the robot stays put, as after `park`. With `then`,
+        the move comes after the one under way instead of replacing it. False for a
+        robot this program may not drive, for a move out of bounds, and for a turn asked of
+        a car-like robot (it cannot turn at rest)."""
+        task = self.tasks.get(robot)
+        if task is None or not (math.isfinite(distance_m) and math.isfinite(turn_deg)):
+            return False
+        if abs(distance_m) > STEP_MOST_M or abs(turn_deg) > STEP_MOST_DEG or (task.car and turn_deg):
+            return False
+        if abs(distance_m) < 0.01 and abs(turn_deg) < 0.5:
+            return False
+        parts = []
+        if abs(turn_deg) >= 0.5:
+            parts.append(f"Tourne de {abs(turn_deg):.0f}° à {'gauche' if turn_deg > 0 else 'droite'}")
+        if abs(distance_m) >= 0.01:
+            parts.append(f"{'Avance' if distance_m > 0 else 'Recule'} de {abs(distance_m):.1f} m".replace('.', ','))
+        move = dict(turn=math.radians(turn_deg), distance=float(distance_m), text=' · '.join(parts),
+                    turned=0.0, yaw=None, start=None, deadline=None, next=[])
+        current = task.step
+        if then and current is not None:
+            current['next'].append(move)
+            return True
+        self.park(robot)
+        task.step = move
         return True
 
     def release(self, robot):
@@ -699,6 +778,7 @@ class Explorer:
         task = self.tasks.get(robot)
         if task is None:
             return False
+        task.step = None
         if task.manual is not None:
             task.manual = None
             task.arrived, task.best = 0, None
@@ -1158,7 +1238,8 @@ class Explorer:
         summary['active'] = self.active
         # Something of ours may be moving: the fleet explores, or a robot is on its way to a point.
         orders = [task.manual for task in self.tasks.values()]
-        summary['driving'] = self.active or any(order and not order['held'] for order in orders)
+        summary['driving'] = (self.active or any(order and not order['held'] for order in orders)
+                              or any(task.step for task in self.tasks.values()))
         return summary
 
     def binary(self):
@@ -1205,6 +1286,8 @@ class Explorer:
         config, worker, source = self.config, task.worker, task.worker.source
         with task.lock:
             status, path, kind = task.status, task.path, task.kind
+        if task.step:
+            return self.drive_step(task, task.step, dt)
         # Driven when the fleet explores, or when this robot has been sent somewhere by hand.
         if not (self.active or task.manual) or status != 'moving' or len(path) < 2:
             return self.halt(task)
@@ -1314,6 +1397,71 @@ class Explorer:
         previous = task.command[0]
         linear = min(linear, previous+1.5*dt) if linear > previous else linear
         self.send(task, linear, angular)
+
+    def drive_step(self, task, step, dt):
+        """A short move asked for by hand (`step`): the turn first, then the straight
+        line, both measured on the robot's odometry."""
+        config, worker, source = self.config, task.worker, task.worker.source
+        if step['deadline'] is None:
+            step['deadline'] = time.monotonic()+STEP_PATIENCE_S
+        if time.monotonic() > step['deadline']:
+            task.step = None          # it could not be finished (something in the way, no pose): what came after is dropped
+            return self.halt(task)
+        pose = source.latest_pose()
+        if pose is None or pose[5] > 2.0:
+            return self.halt(task, 'nopose')
+        x, y, z, yaw, stamp, _ = pose
+        if step['yaw'] is not None:
+            step['turned'] += (yaw-step['yaw']+math.pi) % (2*math.pi)-math.pi
+        step['yaw'] = yaw
+        left = step['turn']-step['turned']
+        if abs(left) > STEP_TURN_DONE_RAD and step['start'] is None:
+            rate = float(np.clip(1.6*left, -config['turn_rps'], config['turn_rps']))
+            if abs(rate) < STEP_TURN_LEAST_RPS:
+                rate = math.copysign(STEP_TURN_LEAST_RPS, left)
+            with task.lock:
+                task.driver_status = None
+            return self.send(task, 0.0, rate)
+        if step['start'] is None:
+            step['start'] = (x, y, yaw)      # the straight line starts here, along this heading
+        sx, sy, heading = step['start']
+        direction = FORWARD if step['distance'] >= 0 else REVERSE
+        covered = ((x-sx)*math.cos(heading)+(y-sy)*math.sin(heading))*direction
+        left = abs(step['distance'])-covered
+        if left < STEP_DONE_M:
+            following = step['next']
+            if following:             # the next move asked for, from where this one ends
+                following[0]['next'] = following[1:]
+                task.step = following[0]
+                return self.send(task, 0.0, 0.0)
+            task.step = None
+            if task.manual:
+                task.manual['point'] = (x, y)
+            task.silent = 15
+            return self.halt(task)
+        with worker.state_lock:
+            scan_age = None if worker.completed_at is None else time.monotonic()-worker.completed_at
+            scan, scan_stamp = worker.scan_bytes, worker.scan_stamp
+        if scan_age is None or scan_age > 6.0 or scan_stamp is None or stamp-scan_stamp > 1.5:
+            return self.halt(task, 'nolidar')
+        speed = min(config['speed_mps'], STEP_SPEED_MPS, 0.1+0.8*left)
+        if len(scan) >= 16:
+            cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
+            base = float(worker.cache.ground_at([[x, y]], 3.0)[0])
+            base = z-0.3 if math.isnan(base) else base
+            radius = config['robot_radius_m']
+            hits = returns_in_the_way(cloud, base, (x, y, yaw), direction, radius-0.1,
+                                      radius+0.3+0.6*speed, radius-0.1)
+            if len(hits) >= 3:
+                return self.halt(task, 'blocked')
+        with task.lock:
+            task.driver_status = None
+        previous = abs(task.command[0])
+        speed = min(speed, previous+(CAR_ACCELERATION_MPS2 if task.car else 1.5)*dt)
+        # Keep the heading of the line: a small correction, none for a car (it steers, and
+        # a yaw rate at this speed would be a sharp turn of its wheels).
+        drift = (heading-yaw+math.pi) % (2*math.pi)-math.pi
+        self.send(task, speed*direction, 0.0 if task.car else float(np.clip(1.5*drift, -0.3, 0.3)))
 
     # --- Car-like robots: driving -------------------------------------------
     def give_way(self, task, in_the_way, now):
