@@ -2,6 +2,7 @@
 
 | Fichier | Contenu |
 |---|---|
+| [banc-perception.html](banc-perception.html) | Banc fixe de perception au sol. Ouvrir le fichier dans un navigateur et déplacer le curseur pour comparer deux relevés simulés et leur atténuation. |
 | `METHODE_STAGE.md` | Lecture du rapport de stage et première adaptation au direct |
 | `CACHE_DIRECT.md` | Passage à la réception complète et au cache spatial, avec les mesures de débit de l'époque |
 

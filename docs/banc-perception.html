@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Empreinte de perception · Banc fixe</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #10161c; color: #e7eef1; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: clamp(16px, 4vw, 40px); max-width: 860px; }
+  h1 { margin: 0; font-size: clamp(1.65rem, 5vw, 2.45rem); line-height: 1.15; }
+  p { color: #becad1; margin: .55rem 0 1.1rem; }
+  figure { margin: 0; padding: clamp(10px, 2.8vw, 24px); background: #18232b; border: 1px solid #35444d; border-radius: 12px; }
+  svg { display: block; width: 100%; }
+  svg text { fill: #b8c5cc; font: 16px system-ui, sans-serif; }
+  .plate { fill: #20303a; stroke: #667883; stroke-width: 1.5; }
+  .field { fill: none; stroke: #92a4ae; stroke-width: 2; stroke-dasharray: 6 6; }
+  .samples { fill: #71e0ce; }
+  figcaption { display: flex; flex-wrap: wrap; gap: .3rem 1rem; font-size: .86rem; color: #d3dee3; }
+  figcaption span { display: inline-flex; gap: .4rem; align-items: center; }
+  figcaption i { display: inline-block; width: .8rem; height: .8rem; background: #71e0ce; }
+  .old { background: #407970; }
+  .dash { width: 1.1rem; height: 0; border-top: 2px dashed #92a4ae; background: none; }
+  .controls { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; margin: 1rem 0 .4rem; }
+  button { background: #254740; border: 1px solid #659e93; border-radius: .5rem; padding: .5rem .85rem; color: #e7faf5; font: inherit; cursor: pointer; min-width: 6rem; }
+  input { width: 100%; min-width: 0; accent-color: #71e0ce; }
+  output { font-variant-numeric: tabular-nums; min-width: 4.1em; text-align: right; }
+  :focus-visible { outline: 2px solid #f4c27b; outline-offset: 3px; }
+  #status { color: #dbe5e9; margin-bottom: .35rem; }
+  small { color: #a9bac1; }
+</style>
+<main>
+  <h1>Empreinte de perception au sol</h1>
+  <p>Le capteur reste en place. Il relève la mire gauche à 0 s, puis tourne et relève la mire droite à 5 s.</p>
+  <figure>
+    <svg viewBox="0 0 540 325" role="img" aria-labelledby="titre dessin">
+      <title id="titre">Deux mires vues depuis le même capteur fixe</title>
+      <desc id="dessin">Le contour en pointillés délimite le champ théorique. Les carrés représentent les points mesurés. Un écran masque une partie de la mire droite.</desc>
+      <defs>
+        <pattern id="grid" width="25" height="25" patternUnits="userSpaceOnUse"><path d="M25 0H0V25" fill="none" stroke="#293741"/></pattern>
+        <g id="point"><rect x="-4" y="-4" width="8" height="8" rx="1"/></g>
+      </defs>
+      <rect x="1" y="1" width="538" height="292" rx="8" fill="url(#grid)"/>
+      <g text-anchor="middle"><text x="146" y="20">Mire gauche</text><text x="394" y="20">Mire droite</text></g>
+      <rect class="plate" x="105" y="52" width="82" height="78" rx="2"/>
+      <rect class="plate" x="353" y="52" width="82" height="78" rx="2"/>
+      <path id="field" class="field" d="M270 263 L64 95 Q110 36 174 23 Z"/>
+      <g class="samples" id="left-samples">
+        <use href="#point" x="125" y="70"/><use href="#point" x="146" y="70"/><use href="#point" x="167" y="70"/>
+        <use href="#point" x="125" y="91"/><use href="#point" x="146" y="91"/><use href="#point" x="167" y="91"/>
+        <use href="#point" x="125" y="112"/><use href="#point" x="146" y="112"/><use href="#point" x="167" y="112"/>
+      </g>
+      <g class="samples" id="right-samples" opacity="0">
+        <use href="#point" x="414" y="70"/><use href="#point" x="414" y="91"/><use href="#point" x="414" y="112"/>
+        <use href="#point" x="394" y="112"/>
+      </g>
+      <path d="M313 172 L325 178" stroke="#f4c27b" stroke-width="7" stroke-linecap="round"/>
+      <text x="342" y="184">Écran opaque</text>
+      <circle cx="270" cy="263" r="9" fill="#19252d" stroke="#f4c27b" stroke-width="3"/>
+      <text x="270" y="294" text-anchor="middle">Capteur fixe</text>
+    </svg>
+    <figcaption><span><i class="dash"></i>Champ théorique</span><span><i></i>Mesure récente</span><span><i class="old"></i>Mesure ancienne</span></figcaption>
+  </figure>
+  <div class="controls">
+    <button id="play" type="button">Lire</button>
+    <input id="time" type="range" min="0" max="15" step="0.1" value="0" aria-label="Temps de la séquence, en secondes">
+    <output for="time" id="clock">0,0 s</output>
+  </div>
+  <p id="status">Mesure de la mire gauche.</p>
+  <small>Relevés fictifs de calibration. La luminosité de chaque mesure diminue de moitié toutes les 3 secondes.</small>
+</main>
+<script>
+  const time = document.getElementById('time');
+  const play = document.getElementById('play');
+  const statusLine = document.getElementById('status');
+  const clock = document.getElementById('clock');
+  const left = document.getElementById('left-samples');
+  const right = document.getElementById('right-samples');
+  const field = document.getElementById('field');
+  let playing = false, startTime = 0, animation = 0;
+
+  function render() {
+    const t = Number(time.value);
+    left.setAttribute('opacity', 2 ** (-t / 3));
+    right.setAttribute('opacity', t < 5 ? 0 : 2 ** (-(t - 5) / 3));
+    field.setAttribute('transform', t < 5 ? '' : 'translate(540 0) scale(-1 1)');
+    clock.value = t.toLocaleString('fr-FR', {minimumFractionDigits: 1}) + ' s';
+    time.setAttribute('aria-valuetext', clock.value);
+    statusLine.textContent = t < 5 ? 'Dernier relevé à gauche. La mire droite attend sa première mesure.'
+      : 'Dernier relevé à droite. Les points relevés à gauche continuent de pâlir.';
+    play.textContent = playing ? 'Pause' : t === 15 ? 'Rejouer' : 'Lire';
+  }
+  function stop() {
+    playing = false;
+    cancelAnimationFrame(animation);
+    render();
+  }
+  function advance(now) {
+    const elapsed = (now - startTime) / 1000;
+    time.value = Math.min(15, elapsed);
+    if (elapsed >= 15) { stop(); return; }
+    render();
+    animation = requestAnimationFrame(advance);
+  }
+  play.addEventListener('click', () => {
+    if (playing) { stop(); return; }
+    if (Number(time.value) === 15) time.value = 0;
+    startTime = performance.now() - Number(time.value) * 1000;
+    playing = true;
+    render();
+    animation = requestAnimationFrame(advance);
+  });
+  time.addEventListener('input', stop);
+  render();
+</script>
+</html>
