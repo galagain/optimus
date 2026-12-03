@@ -1314,7 +1314,16 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             enclosed='Aucun passage — attend que la voie se dégage',
             reached='Point atteint — attend un ordre', nearest='Au plus près du point demandé',
             unreachable='Point inaccessible — attend un ordre',
-            parked='À l’arrêt — attend un ordre', step='Exécute un déplacement')
+            parked='À l’arrêt — attend un ordre', step='Exécute un déplacement',
+            held='Commandes retenues — un robot du même nom est en marche')
+
+
+def yielding(worker):
+    """True while this robot is not driven because the robot of the same name is: the
+    Scout of the simulator and the real one listen to the same command key
+    (sources/zenoh_source.py, withheld)."""
+    check = getattr(getattr(worker, 'source', None), 'withheld', None)
+    return bool(check) and check() == 'shared'
 
 
 class Task:
@@ -1707,8 +1716,11 @@ class Explorer:
         if fields:
             grid.zones = [zone for zone in grid.zones
                           if any(np.isfinite(dist[zone['cells']]).any() for dist in fields)]
-        # The robots sent somewhere by hand take no part in the sharing of zones and rounds.
-        shared = [entry if entry['order'] is None else dict(entry, dist=None) for entry in searches]
+        # The robots sent somewhere by hand take no part in the sharing of zones and rounds;
+        # nor do those whose commands are withheld: their zones go to the others.
+        waiting = {entry['task'].id for entry in searches if yielding(entry['task'].worker)}
+        shared = [entry if entry['order'] is None and entry['task'].id not in waiting else dict(entry, dist=None)
+                  for entry in searches]
         chosen = assign(shared, grid.zones, grid, config) if active else {}
         rounds = self.rounds(shared, chosen, grid, poses, now) if active and config['patrol'] else {}
         zone_owner = {}
@@ -1718,6 +1730,9 @@ class Explorer:
                 continue          # told otherwise while this map was being built: the next plan is on its way
             if not active and order is None:
                 task.set_plan('paused')
+                continue
+            if task.id in waiting:
+                task.set_plan('held')       # an order given by hand stands: it is taken up once driven again
                 continue
             if entry['dist'] is None:
                 task.set_plan('waiting')
@@ -2115,6 +2130,8 @@ class Explorer:
         # Driven when the fleet explores, or when this robot has been sent somewhere by hand.
         if not (self.active or task.manual) or status != 'moving' or len(path) < 2:
             return self.halt(task)
+        if yielding(worker):
+            return self.halt(task, 'held')     # until the next plan says so too
         pose = source.latest_pose()            # (x, y, z, yaw, sim stamp, wall age)
         if pose is None or pose[5] > 2.0:
             return self.halt(task, 'nopose')
@@ -2301,6 +2318,8 @@ class Explorer:
         if time.monotonic() > step['deadline']:
             task.step = None          # it could not be finished (something in the way, no pose): what came after is dropped
             return self.halt(task)
+        if yielding(worker):
+            return self.halt(task, 'held')
         pose = source.latest_pose()
         if pose is None or pose[5] > 2.0:
             return self.halt(task, 'nopose')

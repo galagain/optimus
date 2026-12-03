@@ -20,6 +20,13 @@ routers linked: both publish scout/tf, scout/odom and tf_static) are told apart 
 their clock: the simulator stamps its messages with the time since it started, the
 real robot with the date. A transform is only ever used with scans of its own clock
 (TransformBuffer, wall_clock).
+
+Their velocity key is the same too (scout/cmd_vel): a command for the simulated robot
+would drive the real one. With `"cmd_vel_alone": true` a robot is not driven while the
+other one is heard: poses of another clock under its own keys, which the base driver
+of the real robot publishes for as long as it runs (ZenohSource.withheld). Nothing is
+asked of the routers for this: on 3 Dec 2026, asking the simulator's router several
+times a second who listened to the key (its admin space) froze it.
 """
 from bisect import bisect_right
 import json
@@ -36,6 +43,8 @@ FLOAT32 = 7
 # date has been past it since 2001.
 SIMULATED_BEFORE_S = 1e9
 CAMERA_CHECK_PERIOD_S = 2.0   # how often the demand for the camera's images is looked at
+TWIN_QUIET_S = 5.0            # a robot of the same name is there this long after its last pose
+OWN_POSE_FRESH_S = 2.0        # its own poses must be this recent for its keys to be known to work
 
 
 class Cdr:
@@ -323,6 +332,9 @@ class ZenohSource:
         self.worker = worker
         self.config = config
         self.pose_wall = None
+        self.twin_wall = None       # when a pose of another clock last came under its own keys
+        self.alone = bool(config.get('cmd_vel_alone'))
+        self.held = False           # what the log last said about it (tell)
         self.buffer = TransformBuffer()
         self.last_stamp = None
         self.wall = None            # the clock of its scans (wall_clock), None before the first
@@ -394,11 +406,18 @@ class ZenohSource:
         robot that publishes under the same key."""
         return self.wall is None or wall_clock(stamp) == self.wall
 
+    def heard(self, stamp):
+        """A pose came under the robot's own keys: its own, or — read on another clock —
+        that of the robot of the same name, whose base driver is therefore running."""
+        if self.own_clock(stamp):               # another robot's poses do not keep this one's fresh
+            self.pose_wall = time.monotonic()
+        else:
+            self.twin_wall = time.monotonic()
+
     def transforms(self, data):
         for sample in decode_transforms(data):
             self.buffer.add(*sample)
-            if self.own_clock(sample[0]):       # another robot's poses do not keep this one's fresh
-                self.pose_wall = time.monotonic()
+            self.heard(sample[0])
 
     def static_transforms(self, data):
         for sample in decode_transforms(data):
@@ -408,8 +427,7 @@ class ZenohSource:
         # Same pose as the odom → base TF; keeps the stream usable without /tf.
         sample = decode_odometry(data)
         self.buffer.add(*sample)
-        if self.own_clock(sample[0]):
-            self.pose_wall = time.monotonic()
+        self.heard(sample[0])
 
     def latest_pose(self):
         """(x, y, z, yaw, stamp, seconds since it arrived) of the base in the common
@@ -423,10 +441,39 @@ class ZenohSource:
             return None
         return (*self.worker.aligned_pose(rotation, position), stamp, time.monotonic()-self.pose_wall)
 
+    def withheld(self, now=None):
+        """Why no motion is sent to this robot for now, None when it can be driven
+        (`"cmd_vel_alone": true`; a robot without it is always driven).
+        'shared': the robot of the same name was heard less than TWIN_QUIET_S ago — its
+        base driver runs, and listens to the same command key.
+        'unknown': nothing says it does not — the clock of this robot is not known before
+        its first scan, or its own poses, which come under the keys the other one would
+        be heard on, do not arrive."""
+        if not self.alone:
+            return None
+        now = time.monotonic() if now is None else now
+        if self.wall is None or self.pose_wall is None or now-self.pose_wall > OWN_POSE_FRESH_S:
+            return 'unknown'
+        shared = self.twin_wall is not None and now-self.twin_wall < TWIN_QUIET_S
+        self.tell(shared)
+        return 'shared' if shared else None
+
+    def tell(self, held):
+        """One line in the log each time the other robot comes or goes."""
+        if held != self.held:
+            self.held = held
+            name, key = self.config.get('id', ''), self.command_key
+            print(f'{name} : commandes retenues — un robot du même nom est en marche, il écoute aussi {key}' if held
+                  else f'{name} : commandes ouvertes — plus de robot du même nom en marche', flush=True)
+
     def command(self, linear, angular):
-        """geometry_msgs/Twist: forward speed (m/s) and yaw rate (rad/s, positive to the left)."""
+        """geometry_msgs/Twist: forward speed (m/s) and yaw rate (rad/s, positive to the left).
+        While its commands are withheld only a stop goes out: it ends the motion under
+        way, and is harmless to whoever else listens."""
         if self.publisher is None:
             raise RuntimeError('Ce robot est en lecture seule')
+        if (linear or angular) and self.withheld():
+            linear = angular = 0.0
         self.publisher.put(b'\x00\x01\x00\x00'+struct.pack('<6d', linear, 0, 0, 0, 0, angular))
 
     def lookup(self, target, source, stamp):

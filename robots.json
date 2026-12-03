@@ -32,6 +32,7 @@
       "id": "sim-scout",
       "name": "Sim · Scout",
       "color": "#ffb454",
+      "body": "scout_2",
       "source": "zenoh",
       "camera": true,
       "endpoint": "tcp/192.168.1.107:7447",
@@ -56,7 +57,10 @@
       "voxel_m": 0.05,
       "prediction_voxel_m": 0.2,
       "history_seconds": 10,
-      "history_max_scans": 120
+      "history_max_scans": 120,
+      "cmd_vel_topic": "cmd_vel",
+      "cmd_vel_alone": true,
+      "explore": true
     },
     {
       "id": "sim-a2",
@@ -89,6 +93,7 @@
       "history_seconds": 10,
       "history_max_scans": 120,
       "cmd_vel_topic": "cmd_vel",
+      "cmd_vel_alone": true,
       "explore": true
     },
     {
@@ -125,8 +130,8 @@
   ],
   "ground_workers": 3,
   "exploration": {
-    "speed_mps": 0.7,
-    "turn_rps": 1.2,
+    "speed_mps": 1.5,
+    "turn_rps": 1.8,
     "radius_m": 40
   }
 }

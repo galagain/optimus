@@ -84,7 +84,8 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 .robot .task[data-status=blocked] i, .robot .task[data-status=giveway] i, .robot .task[data-status=stuck] i,
 .robot .task[data-status=enclosed] i, .robot .task[data-status=notice] i { background: #d89442; }
 .robot .task[data-status=notice] { color: var(--text); }
-.robot .task[data-status=nolidar] i, .robot .task[data-status=nopose] i { background: var(--dynamic); }
+.robot .task[data-status=nolidar] i, .robot .task[data-status=nopose] i,
+.robot .task[data-status=held] i { background: var(--dynamic); }
 .robot .task[data-status=done] i, .robot .task[data-status=reached] i { background: #3ddc97; }
 .robot .task[data-status=nearest] i, .robot .task[data-status=unreachable] i { background: #d89442; }
 .robot.picked { box-shadow: 0 0 0 1px var(--robot); border-color: var(--robot); }

@@ -52,7 +52,10 @@ clic sur un robot puis sur la carte — et lentement (`"exploration"` : 0,3 m/s,
 0,5 rad/s, 20 m autour du départ). Retirer `cmd_vel_topic` et `explore` d'un
 robot le remet en lecture seule. Attention : les routeurs Zenoh du réseau sont
 reliés entre eux, donc une commande publiée sur `scout/cmd_vel` atteint tout ce
-qui écoute cette clé, simulateur comme robot physique.
+qui écoute cette clé, simulateur comme robot physique. Les robots de la scène
+Isaac Sim portent pour cela `"cmd_vel_alone": true` : ils ne sont commandés que
+tant que le robot physique du même nom ne se fait pas entendre
+([sources/README.md](sources/README.md)).
 
 ## Organisation
 
@@ -128,6 +131,7 @@ Par robot, l'essentiel :
 | `frame`, `base_frame` | repère de la carte et repère du robot |
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
+| `cmd_vel_alone` | (Zenoh) le robot n'est pas commandé tant qu'un robot du même nom se fait entendre sous ses clés de pose : pour un robot simulé qui porte le nom d'un robot physique |
 | `base_to_centre_m` | distance du repère du robot au milieu du robot, vers l'avant (0,325 : le `base_link` du Patrol est au sol sous l'essieu arrière ; la carte et l'exploration placent un robot par son milieu) |
 | `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (1,0 : le lidar du Patrol voit le robot lui-même ; même limite que son odométrie, `rko_lio.yaml`) |
 | `max_range_m` | les retours plus lointains que cette distance sont ignorés (40 sur le Scout : un scan de son Ouster portait quatre retours à 402 m ; l'un d'eux, pris pour du sol, étendait la grille de la carte à 388 m × 170 m) |

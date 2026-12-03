@@ -51,6 +51,8 @@ directement, sans ROS ni Docker.
 - Si l'horloge du robot recule de plus d'une seconde, le simulateur a redémarré :
   la carte du robot est remise à zéro.
 - `cmd_vel_topic` rend le robot commandable (`geometry_msgs/Twist`).
+- `cmd_vel_alone` ne le commande que tant qu'aucun robot du même nom ne se fait
+  entendre (voir « Une clé de commande, deux robots »).
 - `"camera": true` cherche une caméra sous `camera_topic` (`rgb`) et
   `camera_info_topic` (`camera_info`). Option éteinte par défaut : voir
   [perception/README.md](../perception/README.md), « Caméra ».
@@ -59,7 +61,11 @@ directement, sans ROS ni Docker.
 `a2/…` (un quadrupède Unitree A2, gabarit `unitree_a2` ; seul son LiDAR avant,
 `a2/point_cloud`, est lu, pas `a2/point_cloud_rear`), un repère commun `world` dans
 le `tf_static` global, des nuages à environ 5 Hz. Elle tourne à 0,2 × le temps réel
-et **garde la dernière commande de vitesse reçue**. Sa configuration change parfois
+(0,16 mesuré le 3 décembre 2026 sur `clock`) et **garde la dernière commande de
+vitesse reçue**. Les vitesses de `robots.json` sont celles du robot dans la
+simulation : à l'écran il avance six fois moins vite (1,5 m/s demandé, 0,23 m/s
+vu), d'où des vitesses proches du maximum des robots (`"exploration"` : 1,5 m/s,
+1,8 rad/s). Sa configuration change parfois
 (adresse, noms de repères, topics routés) : en cas de robot muet, lister les topics
 du pont avant de chercher ailleurs — jamais avec un abonnement à `**`, qui tire
 aussi les images. Simulation ouverte mais à l'arrêt, ses clés restent déclarées et
@@ -71,14 +77,46 @@ qu'elle joue. Un Patrol y a été annoncé le 3 décembre : `robots.json` le pr�
 `patrol/base_link`). Ce jour-là le routeur ne publiait aucune clé pour lui : noms à
 confirmer quand il publiera (`@/*/router/publisher/**` les liste sans rien tirer).
 
-**Le Scout simulé n'est pas commandé** (`robots.json`, sans `cmd_vel_topic`). Son
-espace de noms est celui du Scout physique, et le 3 décembre 2026 le routeur de la
-simulation et le pont du Scout physique étaient reliés (`@/*/router`, dans l'espace
-d'administration de l'un, liste l'autre parmi ses sessions) : une commande publiée
-sur `scout/cmd_vel` pour le robot simulé arrive aussi au robot physique, qui roulerait
-dans le hall sur un trajet calculé pour la simulation. Remettre `cmd_vel_topic` et
-`explore` seulement quand les deux routeurs sont séparés, ou quand le Scout simulé a
-changé d'espace de noms.
+**Une clé de commande, deux robots.** L'espace de noms du Scout simulé est celui du
+Scout physique, et le routeur de la simulation et le pont du Scout physique sont
+reliés (`@/*/router`, dans l'espace d'administration de l'un, liste l'autre parmi
+ses sessions) : une commande publiée sur `scout/cmd_vel` pour le robot simulé arrive
+aussi au robot physique dès que son pilote de base tourne, et il roulerait dans le
+hall sur un trajet calculé pour la simulation. Les robots de la simulation portent
+donc `"cmd_vel_alone": true` (`ZenohSource.withheld`) : un tel robot n'est pas
+commandé tant que l'autre robot du même nom se fait entendre.
+
+- Il se fait entendre par ses poses : des messages d'une autre horloge sous les
+  propres clés de pose du robot (`scout/odom`, `scout/tf`). Le pilote de base du
+  Scout physique (`scout_base_node`, le nœud qui écoute `/scout/cmd_vel`) publie les
+  deux tant qu'il tourne. Constaté le 3 décembre 2026, pilote arrêté : plus rien de
+  daté sur ces deux clés (l'odométrie du lidar passe par `tf` et
+  `scout/rko_lio/odom`).
+- Entendu depuis moins de 5 s : aucun mouvement ne part. Seul un arrêt (vitesses
+  nulles) passe, pour finir le mouvement en cours ; le robot affiche « Commandes
+  retenues — un robot du même nom est en marche », ses zones vont aux autres, et il
+  repart de lui-même 5 s après le dernier message de l'autre. Chaque changement fait
+  une ligne dans le journal.
+- Avant le premier scan (l'horloge du robot n'est pas connue) ou sans ses propres
+  poses depuis 2 s (rien ne dit que ces clés sont reçues) : rien n'est supposé,
+  aucun mouvement non plus.
+
+Limites. Un mouvement peut encore partir entre le démarrage du pilote de l'autre
+robot et l'arrivée de sa première pose (quelques dizaines de millisecondes). Et la
+détection repose sur ce que publie ce pilote : avant de donner `cmd_vel_topic` à un
+autre robot simulé qui a un jumeau physique, vérifier que le pilote du jumeau publie
+son odométrie ou ses transformations sous les mêmes clés. La scène IRL n'a pas
+l'option : commandé depuis son propre routeur, le Scout physique entraîne le Scout
+simulé, sans risque pour personne.
+
+**Ne pas interroger un routeur en boucle.** Une première version demandait quatre
+fois par seconde au routeur de la simulation qui écoutait la clé
+(`@/<routeur>/router/subscriber/scout/cmd_vel`, dans son espace d'administration :
+la réponse dit bien si le pont de l'autre robot écoute). Le 3 décembre 2026, quelques
+secondes après l'ouverture de la scène avec ce code, ce routeur s'est figé : port
+ouvert, plus aucune session acceptée, plus de données, jusqu'à sa relance. Une
+question ponctuelle à l'espace d'administration reste sans danger apparent (des
+dizaines ce jour-là) ; rien de périodique, et rien pendant qu'une scène s'ouvre.
 
 **Deux robots du même nom, deux horloges.** Reliés, les deux Scout publient sous les
 mêmes clés : `scout/tf` et `scout/odom` (le lien `scout/odom → scout/base_link` de
