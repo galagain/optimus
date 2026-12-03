@@ -334,7 +334,8 @@ sol, l'odométrie rko_lio, le nuage reçu à 2 Hz par le pont Zenoh du robot. Ga
 0,05 m de sécurité ; il lui faut donc 1,3 m entre deux obstacles.
 
 Mesuré le 3 décembre 2026 sur deux enregistrements du robot à l'arrêt dans le hall
-(5 et 10 minutes, 1 827 scans), rejoués dans la vraie chaîne (scan → sol → carte) :
+(5 et 10 minutes, 1 827 scans), des personnes autour de lui, rejoués dans la vraie
+chaîne (scan → sol → carte) :
 
 - le repère de l'odométrie penche de 2,5° par rapport au sol, et flotte robot à
   l'arrêt : ±5 cm en hauteur, jusqu'à 1° d'inclinaison. Le sol que montre le scan
@@ -357,11 +358,26 @@ Mesuré le 3 décembre 2026 sur deux enregistrements du robot à l'arrêt dans l
 | Cellules « Pente » sur le sol plat | 5 à 17 m² | aucune |
 | Grille de la carte, temps d'un calcul (premier enregistrement, 200 scans) | 388 m × 170 m, 73 ms | 36 m × 27 m, 6 ms |
 
+En roulant, le même jour : un troisième enregistrement de 5 minutes (610 scans), le
+robot conduit par quelqu'un d'autre qu'Optimus sur 41 m, jusqu'à 1,5 m/s et 32°/s.
+La hauteur donnée par l'odométrie y passe de 0,01 à 0,56 m sur un sol plat.
+
+| | Avant | Après |
+|---|---|---|
+| Scans refusés par le contrôle de cohérence | 40 | 0 |
+| Carte déclarée incohérente et reconstruite de zéro | 2 fois | jamais |
+| Terrain libre à la fin | 21 m² | 57 m² |
+| Hauteur du sol sur la carte (1 % à 99 % des cellules) | étalée sur 2,2 m | dans 0,18 m |
+| Cellules « Pente » | 2,7 m² | aucune |
+
+Une instance en lecture seule a suivi ce trajet en direct avec les nouveaux réglages :
+aucun scan perdu, 20 ms par calcul de carte.
+
 Ce que cela ne dit pas, et ce qui reste :
 
-- **rien n'a été vérifié en roulant** : les deux enregistrements sont à l'arrêt, des
-  personnes autour du robot. Le calage de chaque scan sur le sol est fait pour tenir
-  quand l'odométrie dérive en hauteur ou en inclinaison, mais ce n'est pas mesuré ;
+- **Optimus n'a pas encore conduit le Scout sur cette carte** : ni « Explorer » ni un
+  ordre à la main n'ont été essayés avec ces réglages. Les mesures viennent
+  d'enregistrements rejoués et d'une écoute en direct ;
 - le robot ne connaît le sol qu'à 4 m autour de lui : envoyé plus loin, il avance
   jusqu'au bord du terrain connu, puis repart quand la carte s'ouvre ;
 - pas de correction du tour de lidar pour une source Zenoh (`deskew` n'existe que pour
