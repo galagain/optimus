@@ -1,14 +1,18 @@
-"""Heat map of what one robot's lidar measures on the ground, in its map frame.
+"""Heat map of what one robot's lidar touches, seen from above, in its map frame.
 
-Each cell of ground counts the returns the lidar got from it since the map began, and
-the page paints the counts like a map of where people run: nearly black where the lidar
-hardly measured, then red, orange and white where it measured most, on a logarithmic
-scale. The bright lanes are where the robot drove and looked. What stays dark inside the
-theoretical field of its lidar (`field`) is ground it does not measure: something in the
-way, a floor that sends nothing back, or no floor at all.
+Each cell counts the returns the lidar got from it since the map began (the floor, and
+whatever stands on it up to TOP_M: walls, people, objects), and the page paints the
+counts like a map of where people run: nearly black where the lidar hardly touched
+anything, then red, orange and white where it touched most, on a logarithmic scale. The
+bright lanes are where the robot drove and looked, the bright lines are walls. What
+stays dark inside the theoretical field of its lidar on the floor (`field`) is ground it
+does not measure: something in the way, a floor that sends nothing back, or no floor.
+
+Only the floor was counted at first: a parked Patrol then lit a few arcs, where its
+lowest rings fall, while its lidar touched walls all around (3 Dec 2026).
 
 One scan in SCAN_STEP is counted: the picture is the same and a scan of the Patrol
-touches a thousand cells, ten times a second.
+touches a few thousand cells, ten times a second.
 """
 import base64
 import math
@@ -19,50 +23,55 @@ CELL_M = 0.25
 SCAN_STEP = 5              # one scan in five is counted (two a second from a 10 Hz lidar)
 DIM_SHARE = 5.0            # the cells below this percentile of the counts are the darkest
 BRIGHT_SHARE = 99.5        # those above this one are at full brightness
-LEVELS = 255               # brightness levels sent to the page; 0 is "never measured"
+LEVELS = 255               # brightness levels sent to the page; 0 is "never touched"
 HEIGHT_STEP_M = 0.05       # heights are sent in steps of 5 cm above the lowest cell (255 steps)
+TOP_M = 2.5                # returns higher than this above the floor are left out (ceilings, signs)
 OFFSET = 1 << 20           # cell indices are packed in one integer (cells within +-250 km)
 
 
 class Heatmap:
     def __init__(self):
-        self.keys = np.empty(0, dtype=np.int64)         # packed (i, j) of the cells measured, sorted
-        self.counts = np.empty(0, dtype=np.float64)     # ground returns counted in each
-        self.heights = np.empty(0, dtype=np.float32)    # height of the last one
+        self.keys = np.empty(0, dtype=np.int64)         # packed (i, j) of the cells touched, sorted
+        self.counts = np.empty(0, dtype=np.float64)     # returns counted in each
+        self.heights = np.empty(0, dtype=np.float32)    # height of the lowest one
         self.scans = 0
 
-    def measure(self, points, ground):
-        """Take in the ground returns of one scan (one scan in SCAN_STEP is counted).
-        points: N×3 in the map frame; ground: their ground mask."""
+    def measure(self, points, floor_z=None):
+        """Take in the returns of one scan (one scan in SCAN_STEP is counted).
+        points: N×3 in the map frame; floor_z: height of the floor under the robot, to
+        leave out what is more than TOP_M above it (None: everything counts)."""
         self.scans += 1
         if (self.scans - 1) % SCAN_STEP:
             return
-        floor = np.asarray(points)[np.asarray(ground, dtype=bool)]
-        floor = floor[np.isfinite(floor).all(axis=1)]
-        if len(floor) == 0:
+        points = np.asarray(points)
+        points = points[np.isfinite(points).all(axis=1)]
+        if floor_z is not None:
+            points = points[points[:, 2] <= floor_z + TOP_M]
+        if len(points) == 0:
             return
-        index = np.floor(floor[:, :2] / CELL_M).astype(np.int64) + OFFSET
-        packed, first, found = np.unique(index[:, 0] * (2 * OFFSET) + index[:, 1],
-                                         return_index=True, return_counts=True)
-        heights = floor[first, 2].astype(np.float32)
+        index = np.floor(points[:, :2] / CELL_M).astype(np.int64) + OFFSET
+        keys = index[:, 0] * (2 * OFFSET) + index[:, 1]
+        order = np.argsort(keys, kind='stable')
+        packed, first, found = np.unique(keys[order], return_index=True, return_counts=True)
+        lowest = np.minimum.reduceat(points[order, 2], first).astype(np.float32)
         place = np.searchsorted(self.keys, packed)
         known = place < len(self.keys)
         known[known] = self.keys[place[known]] == packed[known]
         self.counts[place[known]] += found[known]
-        self.heights[place[known]] = heights[known]
+        self.heights[place[known]] = np.minimum(self.heights[place[known]], lowest[known])
         if known.all():
             return
         new = ~known                       # `place` is where each new cell goes in the sorted arrays
         self.keys = np.insert(self.keys, place[new], packed[new])
         self.counts = np.insert(self.counts, place[new], found[new])
-        self.heights = np.insert(self.heights, place[new], heights[new])
+        self.heights = np.insert(self.heights, place[new], lowest[new])
 
     def cells(self):
-        """(x index, y index) of the cells measured, as two arrays."""
+        """(x index, y index) of the cells touched, as two arrays."""
         return self.keys // (2 * OFFSET) - OFFSET, self.keys % (2 * OFFSET) - OFFSET
 
     def levels(self):
-        """Brightness 1..LEVELS of each cell measured: the logarithm of its count, from
+        """Brightness 1..LEVELS of each cell touched: the logarithm of its count, from
         the DIM_SHARE percentile of the counts (1) to the BRIGHT_SHARE one (LEVELS).
         Without the logarithm the few cells where the rings of a parked lidar fall
         would be the only ones lit; between two percentiles the whole range of colours
@@ -74,10 +83,10 @@ class Heatmap:
         return (1 + np.round(share * (LEVELS - 1))).astype(np.uint8)
 
     def snapshot(self):
-        """The heat map as a picture of the cells measured, or None before any measure:
+        """The heat map as a picture of the cells touched, or None before any scan:
         dict(i0, j0, width, height, z0, z_step_m, levels, heights). Cell (i0+a, j0+b) is
-        byte b*width+a of `levels` (0 never measured, else 1..LEVELS) and of `heights`
-        (steps of z_step_m above z0); both are base64. A picture, not a list of cells:
+        byte b*width+a of `levels` (0 never touched, else 1..LEVELS) and of `heights`
+        (the lowest return, in steps of z_step_m above z0); both are base64. A picture, not a list of cells:
         a hall is tens of thousands of cells, and most of a picture is zeros that gzip
         removes."""
         if len(self.keys) == 0:

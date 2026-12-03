@@ -34,7 +34,7 @@ nouvelle démarre.
 | `GET /api/cloud/<id>/rgb` | Carte aux couleurs de la caméra : N × 4 float32 (x, y, z, couleur). Machine du site seulement |
 | `POST /api/semantic` | `{"robot": id, "since": instant du dernier masque reçu}` : une inférence au plus. Réponse : un en-tête JSON (masque en PNG, légende, classes présentes, état) long de `X-Metadata-Bytes` octets, puis le nuage classé — voir « Visualisation sémantique » |
 | `GET /api/explore/map` | Carte de traversabilité : N × 4 float32 (indice x, indice y, hauteur, classe). La carte commune, et autour de chaque robot sa propre vue (`local_radius_m` dans `/api/state`, cercle pointillé sur la page) |
-| `GET /api/heatmap` | Combien le LiDAR de chaque robot a mesuré chaque case de sol depuis le début de sa carte, dans le repère de cette carte. Le JSON fournit la scène, la taille de case et, pour chaque robot, son époque, son champ théorique `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`) et `heat` (`null` avant la première mesure) : une image `width` × `height` dont la case (`i0`+a, `j0`+b) est l'octet b·`width`+a de `levels` (0 jamais mesurée, sinon 1 à 255, logarithme du nombre de retours de sol) et de `heights` (hauteur en pas de `z_step_m` au-dessus de `z0`), tous deux en base64 |
+| `GET /api/heatmap` | Combien le LiDAR de chaque robot a touché chaque case (sol, murs, objets jusqu'à 2,5 m au-dessus du sol) depuis le début de sa carte, dans le repère de cette carte. Le JSON fournit la scène, la taille de case et, pour chaque robot, son époque, le champ théorique de son LiDAR sur le sol `field` (`x`, `y`, `z` du sol sous le capteur, `inner_m`, `outer_m`) et `heat` (`null` avant le premier scan) : une image `width` × `height` dont la case (`i0`+a, `j0`+b) est l'octet b·`width`+a de `levels` (0 jamais touchée, sinon 1 à 255, logarithme du nombre de retours) et de `heights` (hauteur du retour le plus bas, en pas de `z_step_m` au-dessus de `z0`), tous deux en base64 |
 | `POST /api/explore` | `{"action": "start" \| "stop" \| "reset"}` ; `{"action": "goto", "robot": id, "x": m, "y": m}` envoie un robot à un point du repère commun ; `{"action": "release", "robot": id}` annule cet ordre |
 | `POST /api/scene` | `{"scene": "live" \| "irl" \| "demo" \| "camp"}` |
 | `GET /api/assistant` | Réglages de l'assistant ([assistant/](../assistant/README.md)) : modèles, voix, `configured`, `key_hint` — jamais la clé |
@@ -189,15 +189,18 @@ une modification.
   noir), *RGB* (les points aux couleurs de la caméra, machine du site seulement),
   *Visualisation sémantique* (le masque de la caméra et les points à la couleur de
   leur classe ; onglet absent pour un spectateur), *Robots* (une couleur par robot).
-- **Heat map.** Le bouton *Heat map* montre **combien le LiDAR de chaque robot
-  visible a mesuré le sol** depuis le début de sa carte, comme une carte des endroits
-  où les gens courent : chaque case de 25 cm compte ses retours de sol (un scan sur
-  cinq), et la page la peint du presque noir (peu mesurée) au rouge, à l'orange puis au
-  blanc (très mesurée), sur une échelle logarithmique, avec un halo. Les couloirs
-  clairs sont ceux où le robot a roulé et regardé ; là où deux robots ont mesuré le
-  même sol, la plus claire des deux couleurs est gardée. Le cumul repart de zéro quand la carte du robot
-  est réinitialisée ou recalée.
-  Les deux cercles en pointillé bornent le **champ théorique** : là où le LiDAR
+- **Heat map.** Le bouton *Heat map* montre **ce que le LiDAR de chaque robot visible
+  a touché** depuis le début de sa carte, vu de dessus, comme une carte des endroits où
+  les gens courent : chaque case de 25 cm compte ses retours (le sol, et ce qui est posé
+  dessus jusqu'à 2,5 m : murs, personnes, objets ; un scan sur cinq), et la page la
+  peint du presque noir (peu touchée) au rouge, à l'orange puis au blanc (très touchée),
+  sur une échelle logarithmique, avec un halo. Les couloirs clairs sont ceux où le
+  robot a roulé et regardé, les traits clairs sont les murs ; là où deux robots ont
+  touché le même endroit, la plus claire des deux couleurs est gardée. Le cumul repart
+  de zéro quand la carte du robot est réinitialisée ou recalée. Seul le sol était
+  compté au début : un Patrol à l'arrêt n'allumait que quelques arcs, là où tombent ses
+  anneaux les plus bas (3 déc. 2026).
+  Les deux cercles en pointillé bornent le **sol mesurable en théorie** : là où le LiDAR
   pourrait mesurer le sol s'il était plat et dégagé, entre l'endroit où son anneau le
   plus bas touche le sol (`sensor_height_m` et `lowest_ring_deg` du robot ; 2,76 m
   pour le Patrol) et la portée de sa carte (`cache_radius_m`). Ce qui reste noir dans

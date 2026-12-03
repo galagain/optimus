@@ -195,9 +195,9 @@ function software(list, view, grounds) {
   buffer.getContext('2d').putImageData(image, 0, 0);
   ctx.drawImage(buffer, 0, 0, w, h);
 }
-// Heat map: how much each robot's lidar has measured the ground since its map began
-// (viewer/heatmap.py), painted like a map of where people run: nearly black where it
-// hardly measured, then red, orange and white where it measured most.
+// Heat map: how much each robot's lidar has touched each place since its map began, the
+// floor and what stands on it (viewer/heatmap.py), painted like a map of where people
+// run: nearly black where it hardly touched anything, then red, orange and white.
 const HEAT_STOPS = [[0, [34, 6, 44]], [.2, [84, 10, 44]], [.4, [158, 18, 28]], [.58, [224, 52, 14]],
                     [.74, [252, 128, 20]], [.88, [255, 208, 66]], [1, [255, 250, 222]]];
 const HEAT_BANDS = 32;                           // the 255 levels are painted in this many colours
@@ -232,7 +232,7 @@ async function loadHeat() {
       robot.heat.heights = bytes(robot.heat.heights);
     }
     heat = data;
-    $('heat-note').textContent = 'Cumul depuis le début de la carte, échelle logarithmique';
+    $('heat-note').textContent = 'Retours du LiDAR cumulés depuis le début de la carte, échelle logarithmique';
   } catch {
     if (heatRequest === request) $('heat-note').textContent = 'Données indisponibles';
   } finally {

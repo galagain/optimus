@@ -32,9 +32,9 @@
         <span><i style="background:#6858b2"></i>Passe dessous</span><span><i style="background:#60803e"></i>Franchissable</span>
       </div>
       <div class="group" id="legend-rgb" role="status" hidden></div>
-      <div class="group" id="legend-heatmap" aria-label="Heat map : sol mesuré par le LiDAR depuis le début de la carte, du moins mesuré au plus mesuré, et son champ théorique" hidden>
-        <span><i class="field" aria-hidden="true"></i>Champ théorique</span>
-        <span>Peu mesuré<i class="ramp" aria-hidden="true"></i>Très mesuré</span>
+      <div class="group" id="legend-heatmap" aria-label="Heat map : ce que le LiDAR a touché depuis le début de la carte, du moins touché au plus touché, et le sol qu’il peut mesurer en théorie" hidden>
+        <span><i class="field" aria-hidden="true"></i>Sol mesurable en théorie</span>
+        <span>Peu touché<i class="ramp" aria-hidden="true"></i>Très touché</span>
         <span id="heat-note" role="status">Chargement…</span>
       </div>
       <div class="group" id="scale" role="img" aria-label="Échelle d’élévation" hidden>
@@ -143,7 +143,7 @@
         >Visualisation sémantique</button>
       <button data-mode="robot">Robots</button>
       <button data-mode="heatmap" aria-pressed="false"
-        title="Où le LiDAR a le plus mesuré le sol depuis le début de la carte ; le pointillé borne ce qu’il pourrait mesurer à l’instant"
+        title="Ce que le LiDAR a le plus touché depuis le début de la carte (sol, murs, objets) ; le pointillé borne le sol qu’il peut mesurer à l’instant"
         >Heat map</button>
     </div>
   </div>
