@@ -8,6 +8,7 @@ sends zero velocity to every commanded robot. A viewer that was only watching
 dies in silence: robots that somebody else commands receive nothing from here.
 """
 import multiprocessing
+import os
 import struct
 import time
 import project  # noqa: F401 — vendor/ on the path, for the Zenoh client
@@ -37,6 +38,14 @@ def brake(targets, seconds=2.0):
 
 
 def watch(connection, targets, timeout):
+    # Its own process group: launchd, systemd and a terminal's Ctrl-C end the whole group
+    # of a viewer that dies, and this process with it, before it has stopped anything.
+    # Seen on 3 Dec 2026: the viewer run by launchd crashed, nothing braked, and the
+    # simulated Scout ran on at 2.4 m/s.
+    try:
+        os.setsid()
+    except OSError:
+        pass
     alive, driving = True, False
     while alive:
         try:

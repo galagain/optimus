@@ -1320,6 +1320,16 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             held='Commandes retenues — un robot du même nom est en marche')
 
 
+def ground_under(worker, x, y):
+    """Height of the ground under a robot, on its own map (NaN where it has none).
+    Under the lock of that map: a map that is rebuilt is closed first, and reading a
+    closed one takes the whole viewer down. Seen on 3 Dec 2026: "mutex lock failed",
+    the instant a map was rebuilt while its robot was being driven — and the robot of
+    the simulator ran on at 2.4 m/s on its last command."""
+    with worker.cache_lock:
+        return float(worker.cache.ground_at([[x, y]], 3.0)[0])
+
+
 def yielding(worker):
     """True while this robot is not driven because the robot of the same name is: the
     Scout of the simulator and the real one listen to the same command key
@@ -2238,7 +2248,7 @@ class Explorer:
             c, s = math.cos(yaw), math.sin(yaw)
             dx, dy = cloud[:, 0]-x, cloud[:, 1]-y
             ahead, side = way*(dx*c+dy*s), -dx*s+dy*c
-            base = float(worker.cache.ground_at([[x, y]], 3.0)[0])
+            base = ground_under(worker, x, y)
             base = z-0.3 if math.isnan(base) else base
             height = cloud[:, 2]-base
             radius = task.body['robot_radius_m']
@@ -2363,7 +2373,7 @@ class Explorer:
         speed = min(worker.config.get('speed_mps', config['speed_mps']), STEP_SPEED_MPS, 0.1+0.8*left)
         if len(scan) >= 16:
             cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
-            base = float(worker.cache.ground_at([[x, y]], 3.0)[0])
+            base = ground_under(worker, x, y)
             base = z-0.3 if math.isnan(base) else base
             radius = task.body['robot_radius_m']
             hits = returns_in_the_way(cloud, base, (x, y, yaw), direction, radius-0.1,
@@ -2454,7 +2464,7 @@ class Explorer:
             return False
         x, y, z, yaw, stamp, _ = pose
         cloud = np.frombuffer(scan, dtype=np.float32).reshape(-1, 4)
-        ground_z = float(task.worker.cache.ground_at([[x, y]], 3.0)[0])
+        ground_z = ground_under(task.worker, x, y)
         if math.isnan(ground_z):
             ground_z = z - 0.3
         radius = task.body['robot_radius_m']

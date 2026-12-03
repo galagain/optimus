@@ -300,7 +300,15 @@ suivre) ; rien n'a encore roulé sur le vrai robot.
   rouler quand on cesse d'émettre). `deadman.py` tourne dans un processus séparé,
   nourri par la boucle de conduite : si elle se tait plus de 1,5 s ou si le
   programme meurt pendant qu'il conduit, il envoie des vitesses nulles aux robots
-  commandés par Zenoh.
+  commandés par Zenoh. Il se place dans son propre groupe de processus : launchd,
+  systemd ou un Ctrl-C terminent tout le groupe d'un programme qui meurt, et l'homme
+  mort avec lui avant qu'il ait freiné (vu le 3 déc. 2026 : visualiseur lancé par
+  launchd, planté pendant une conduite, le Scout simulé a continué à 2,4 m/s sur sa
+  dernière commande).
+- **La carte d'un robot ne se lit que sous son verrou** (`worker.cache_lock`) : une
+  carte reconstruite (« carte incohérente — reconstruite ») est d'abord fermée, et
+  lire une carte fermée fait tomber tout le programme (« mutex lock failed »). La
+  conduite passe par `ground_under()` pour la hauteur du sol sous le robot.
 - **Le Patrol** (ROS) : si le programme meurt en conduisant, `nav_vel` se tait,
   twist_mux lâche l'entrée après 0,5 s et le châssis s'arrête.
 - `radius_m` borne l'exploration et les rondes autour du point de départ, ou de

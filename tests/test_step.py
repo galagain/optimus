@@ -17,6 +17,7 @@ class Robot:
         self.source, self.cache = self, self
         self.x = self.y = self.yaw = self.clock = 0.0
         self.state_lock = threading.Lock()
+        self.cache_lock = threading.Lock()
         self.scan_bytes, self.sent = b'', []
 
     pose = property(lambda self: (self.x, self.y, 0.0, self.yaw))
