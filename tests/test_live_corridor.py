@@ -229,3 +229,22 @@ class MarkTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BlindRangeTests(unittest.TestCase):
+    """How far the live check must look for a lidar that sees nothing close (seen_from_m)."""
+
+    def worker(self, sensor, **config):
+        return SimpleNamespace(config=config, sensor=sensor)
+
+    def test_patrol_sees_later_behind_than_ahead(self):
+        # the lidar 0.275 m behind the middle of a robot at (2, 1) heading along +y
+        pose = (2.0, 1.0, math.pi/2)
+        worker = self.worker([2.0, 0.725, 0.74], blind_range_m=0.8)
+        self.assertAlmostEqual(explore.seen_from_m(worker, pose, explore.FORWARD), 0.525)
+        self.assertAlmostEqual(explore.seen_from_m(worker, pose, explore.REVERSE), 1.075)
+
+    def test_without_the_setting_or_a_scan_nothing_changes(self):
+        pose = (0.0, 0.0, 0.0)
+        self.assertEqual(explore.seen_from_m(self.worker([0.0, 0.0, 0.7]), pose, explore.REVERSE), 0.0)
+        self.assertEqual(explore.seen_from_m(self.worker(None, blind_range_m=0.8), pose, explore.REVERSE), 0.0)

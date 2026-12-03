@@ -135,6 +135,7 @@ CAR_DECELERATION_MPS2 = 0.8      # planned slowdowns (a turn, the end of a leg);
                                  # immediate (halt)
 BLOCKED_AFTER_S = 3.0            # something stays in the way that long: its place is marked
 DROP_LOOK_M = 1.0                # the floor must be there this far along the route of a car-like robot
+LOOK_PAST_BLIND_M = 0.4          # the live check of a car-like robot looks this far beyond what its lidar cannot see
 BLOCKED_STATIC_S = 120.0         # how long a place found blocked is avoided...
 BLOCKED_MOVING_S = 15.0          # ... when only moving objects stood there: people move on
 BLOCKED_MARK_M = 0.15            # what is avoided around each return found in the way...
@@ -340,6 +341,24 @@ def returns_on_the_route(cloud, ground_z, pose, direction, start_m, poses, half_
         aside = -dx * math.sin(pose_yaw) + dy * math.cos(pose_yaw)
         touched |= (np.abs(ahead) < start_m) & (np.abs(aside) < half_width_m)
     return cloud[touched]
+
+
+def seen_from_m(worker, pose, direction):
+    """How far from the middle of a robot, the way it drives, its lidar starts to see: its
+    `blind_range_m` (the lidar gives no return closer) from where the sensor sits along
+    the robot. 0 without that setting, or before the first scan.
+
+    The Patrol's lidar is 0.275 m behind its middle and gives nothing closer than 0.8 m:
+    forwards it sees from 0.53 m (the bumper is at 0.49), backwards from 1.08 m only,
+    0.59 m behind the bumper. The corridor of its live check ended at 1.10 m: in reverse
+    it looked at 2 cm of what the lidar can see (3 Dec 2026)."""
+    blind_range_m = worker.config.get('blind_range_m')
+    sensor = getattr(worker, 'sensor', None)
+    if blind_range_m is None or sensor is None:
+        return 0.0
+    x, y, yaw = pose
+    ahead = (sensor[0]-x) * math.cos(yaw) + (sensor[1]-y) * math.sin(yaw)
+    return ahead * direction + blind_range_m
 
 
 def on_the_route(places, poses, half_length_m, half_width_m):
@@ -2265,6 +2284,7 @@ class Explorer:
         radius = task.body['robot_radius_m']
         start = radius - 0.1
         reach = radius + 0.3 + 0.6 * abs(linear)
+        reach = max(reach, seen_from_m(task.worker, (x, y, yaw), direction) + LOOK_PAST_BLIND_M)
         half_width = corridor_half_width_m(task.body)
         # the body along the next metres of the route, not a box straight ahead: in a bend,
         # or beside a handrail the heading is not quite parallel to, the box caught what

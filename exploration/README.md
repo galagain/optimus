@@ -95,6 +95,16 @@ colonnes d'élévation de tous les robots recalés.
   (escalier de 31° approché à 1 m/s) : cage marquée dès 3 m avant la première marche,
   0 case libre sur les 110 du haut de l'escalier à toute distance (60 à 2 m et 110 à
   1 m avant). Pas d'arrêt en direct pour les robots qui tournent sur place.
+- **Marche arrière d'un robot voiture** : le LiDAR du Patrol est 0,275 m derrière son
+  milieu et ne donne rien à moins de 0,8 m (`blind_range_m`) : en arrière il ne voit
+  qu'à partir de 0,59 m derrière le pare-chocs, et le couloir du contrôle en direct
+  s'arrêtait à 0,61 m. Le contrôle regarde maintenant, le long du trajet, jusqu'à 0,4 m
+  au-delà de ce que le LiDAR ne voit pas (0,99 m derrière le pare-chocs ; rien ne
+  change en avant). Plus près, seule la carte sait : elle garde désormais ce que le
+  LiDAR a trouvé autour du robot (voir « Ce que le LiDAR trouve reste »). Limites : le
+  LiDAR ne voit derrière le robot que ce qui dépasse 0,53 m à 0,6 m du pare-chocs
+  (0,4 m à 1,05 m), et rien de ce qui arrive dans la zone aveugle sans avoir été vu
+  avant ; il n'y a pas de capteur arrière.
 - **Libre** : exploré, à plus de `robot_radius_m + safety_m` (0,75 m) de tout
   obstacle. Le coût de passage monte près des obstacles et sur les pentes.
 - **Un robot, sa carte** : obstacles, pentes, marge et coût dépendent du gabarit du robot
