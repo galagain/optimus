@@ -67,7 +67,10 @@ global. La configuration ne lit que la seconde (`"tf_topic": "/tf"`,
 `"min_range_m": 0.7` (valable pour toute source) écarte les retours à moins de
 70 cm du capteur : l'Ouster voit le châssis et le mât du robot (près de 3 000
 points par scan, tous à moins de 0,6 m), qui encerclaient le robot d'obstacles
-sur la carte d'exploration. `reset_topic` (`rko_lio/reset_count`) efface la carte quand l'odométrie repart de
+sur la carte d'exploration. Son odométrie penche et flotte, et le sol du hall brille :
+`level_floor`, `below_floor_m` et `max_range_m` posent chaque scan sur le sol et
+écartent les reflets et les retours fantômes (README à la racine, « Le Scout »).
+`reset_topic` (`rko_lio/reset_count`) efface la carte quand l'odométrie repart de
 zéro, comme en ROS. `endpoint` peut être une liste de routeurs à essayer : ceux du réseau sont reliés
 entre eux, et leurs adresses changent. Les commandes partent sur `scout/cmd_vel` (le robot écoute aussi
 `scout/cmd_vel_stamped`) ; sans `cmd_vel_topic`, rien n'est publié vers le robot.

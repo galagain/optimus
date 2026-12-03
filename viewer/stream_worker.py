@@ -13,6 +13,7 @@ import time
 import numpy as np
 import project
 from perception.consistency import Monitor, describe
+from perception.floor import above_floor, level_move
 from perception.native_backend import SpatialCache
 from perception.objects import Tracker
 from sources.base import TransformUnavailable
@@ -112,6 +113,15 @@ def beyond_range(sensor, min_range_m):
     return sensor[distance >= min_range_m]
 
 
+def within_range(sensor, max_range_m):
+    """The points of a scan (sensor frame) at most `max_range_m` from the sensor. One scan
+    of the Scout's Ouster out of 1 827 held four returns 402 m away, in a hall where every
+    other scan ends at 26 m: one of them taken for ground, and the grid of the map grew to
+    388 m by 170 m (3 Dec 2026)."""
+    distance = np.linalg.norm(sensor, axis=1)
+    return sensor[distance <= max_range_m]
+
+
 def camera_status(camera, light):
     """What the page is told about a robot's colour camera. Its pictures and the map
     painted with them stay on the machine that runs the site ("supported"): raw images
@@ -174,6 +184,7 @@ def ground_pool(workers):
                                mp_context=multiprocessing.get_context('spawn'))
 
 
+BELOW_FLOOR_RISE_DEG = 0.5   # `below_floor_m` without `ground_max_rise_deg`: tilt allowed between the plane and the floor
 SCAN_AGE_MAX_S = 0.5     # a scan that waited longer gives way to the next one, when there is one
 IN_FLIGHT_MOST = 3       # scans of one robot having their ground computed at the same time
 
@@ -201,6 +212,9 @@ class RobotWorker:
         self.monitor = Monitor(config) if config.get('consistency', True) else None
         self.frame, self.moves = np.eye(4), []
         self.frame_lock = threading.Lock()
+        # `level_floor`: the move that lays the last scan on the floor it shows, applied
+        # before `frame` (perception/floor.py).
+        self.level = None
         self.integrated = 0      # scans in the map since it was last rebuilt
         self.notice = None       # (text, wall time) of the last correction, for the viewer
         self.light = None        # (map bytes, elevation bytes, version, epoch, wall time) for remote viewers
@@ -294,6 +308,9 @@ class RobotWorker:
         min_range_m = self.config.get('min_range_m', 0.0)
         if min_range_m > 0.0:
             sensor = beyond_range(sensor, min_range_m)
+        max_range_m = self.config.get('max_range_m')
+        if max_range_m:
+            sensor = within_range(sensor, max_range_m)
         x,y,degrees = self.config.get('alignment',[0,0,0])
         angle = math.radians(degrees)
         c,s = math.cos(angle),math.sin(angle)
@@ -303,10 +320,34 @@ class RobotWorker:
         points = sensor @ rotation.T + origin
         position = alignment @ position + np.array([x,y,0])
         yaw = math.atan2(base_rotation[1,0],base_rotation[0,0])+angle
+        pose = [*position.tolist(),yaw]
+        if self.config.get('level_floor'):
+            level = self.floor_level(sensor, rotation, origin, alignment @ base_rotation)
+            points, rotation, origin, pose = carry(level, points, rotation, origin, pose)
         with self.frame_lock:
             frame, version = self.frame, len(self.moves)
-        points, rotation, origin, pose = carry(frame, points, rotation, origin, [*position.tolist(),yaw])
+        points, rotation, origin, pose = carry(frame, points, rotation, origin, pose)
+        below_floor_m = self.config.get('below_floor_m')
+        floor_z = ground_under_sensor(origin, self.config)
+        if below_floor_m is not None and floor_z is not None:
+            kept = above_floor(points, origin, floor_z, below_floor_m,
+                               self.config.get('ground_max_rise_deg', BELOW_FLOOR_RISE_DEG))
+            points, sensor = points[kept], sensor[kept]
         return points, sensor, rotation, origin, pose, scan.time, version, scan.frame
+
+    def floor_level(self, sensor, rotation, origin, base_rotation):
+        """The move that lays this scan on the floor (`level_floor`): the one found in the
+        scan itself, or the last one found when this scan does not show the floor. The
+        robot's height, roll and pitch then come from the floor it stands on, which the
+        scan shows to the millimetre; its odometry keeps x, y and the heading."""
+        move, tilt_deg, found = level_move(sensor, rotation, origin, base_rotation,
+                                           self.config['sensor_height_m'])
+        if self.level is None:
+            seen = 'sol trouvé dans le scan' if found else 'sol non vu : axe du robot'
+            self.note(f'Carte mise de niveau : le repère de l’odométrie penchait de {tilt_deg:.1f}° ({seen})')
+        if found or self.level is None:
+            self.level = move
+        return self.level
 
     def deskew(self, scan, sensor, times, reference):
         """The scan's points as if all were taken at its stamp (`deskewed`).
@@ -337,9 +378,11 @@ class RobotWorker:
         position = robot_middle(base_rotation, position, base_to_centre_m)
         position = alignment @ np.asarray(position)+np.array([x, y, 0])
         yaw = math.atan2(base_rotation[1, 0], base_rotation[0, 0])+angle
-        frame = self.frame
-        position = frame[:3, :3] @ position+frame[:3, 3]
-        return [*position.tolist(), yaw+math.atan2(frame[1, 0], frame[0, 0])]
+        for move in (self.level, self.frame):
+            if move is not None:
+                position = move[:3, :3] @ position+move[:3, 3]
+                yaw += math.atan2(move[1, 0], move[0, 0])
+        return [*position.tolist(), yaw]
 
     def note(self, text):
         self.notice = (text, time.monotonic())
@@ -390,6 +433,7 @@ class RobotWorker:
             if getattr(self.source, 'camera', None):
                 self.source.camera.clear()
             self.integrated = 0
+            self.level = None        # the new map is levelled on its own first scan
             self.cache_epoch = self.epoch
             with self.state_lock:
                 self.scan_bytes = b''

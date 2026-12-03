@@ -130,9 +130,12 @@ Par robot, l'essentiel :
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
 | `base_to_centre_m` | distance du repère du robot au milieu du robot, vers l'avant (0,325 : le `base_link` du Patrol est au sol sous l'essieu arrière ; la carte et l'exploration placent un robot par son milieu) |
 | `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (1,0 : le lidar du Patrol voit le robot lui-même ; même limite que son odométrie, `rko_lio.yaml`) |
+| `max_range_m` | les retours plus lointains que cette distance sont ignorés (40 sur le Scout : un scan de son Ouster portait quatre retours à 402 m ; l'un d'eux, pris pour du sol, étendait la grille de la carte à 388 m × 170 m) |
 | `deskew`, `point_time_field`, `point_time_unit_s` | chaque point du tour de lidar placé avec la pose qu'avait le capteur à son instant, au lieu de la pose à la date du scan. Un tour dure 0,1 s : à 0,4 m/s en braquant, un mur à 5 m se décalait de 15 cm d'un bout du tour à l'autre, et un objet fixe passait pour mobile. L'heure de chaque point vient du champ `point_time_field` du nuage (`time`, en secondes : Velodyne ; un Ouster : `t`, en nanosecondes, `point_time_unit_s` 1e-9). Nuage daté à la fin du tour (Velodyne) ou à son début (Ouster : chaque scan attend alors la pose de la fin de son tour). Sans `deskew`, rien ne change. 2 ms par tour sur un PC |
 | `sensor_height_m` | hauteur du lidar au-dessus du sol (0,74) : le sol sous le robot est connu, il n'est plus deviné dans le scan. Sans ce réglage il est deviné, ce qui suppose un lidar qui voit le sol tout près ; celui du Patrol ne le voit pas à moins de 2,8 m |
 | `ground_max_rise_deg`, `ground_rise_margin_m` | robot sur un sol construit (hall, parking) : n'est « sol » que ce qui reste à moins de `ground_rise_margin_m` (0,06 m) du plan sous le robot, plus ce qu'une inclinaison de `ground_max_rise_deg` (0,5°) ajoute avec la distance. Sans ces réglages, un objet vu là où le lidar ne voit pas le sol (avant 2,8 m, entre deux nappes, au-delà de 14 m) est pris pour une butte, et la carte se couvre de fausses pentes. Le prix : une rampe plus raide que cette inclinaison devient un obstacle ; sur un site à rampes ou en terrain naturel, monter `ground_max_rise_deg` ou retirer les deux réglages |
+| `level_floor` | robot sur un sol construit et de niveau, avec `sensor_height_m` : chaque scan est posé sur le sol qu'il montre (le plan trouvé dans le scan à moins de 5 m du lidar, à la hauteur de montage). La hauteur, le roulis et le tangage du robot viennent alors du sol, sa place et son cap de l'odométrie, et le sol de la carte est à la hauteur 0. Pour une odométrie dont le repère penche ou flotte : celle du Scout (rko_lio) penche de 2,5° et, robot à l'arrêt, sa hauteur varie de ±5 cm et son inclinaison de 1° ; le sol du hall montait de 4 cm par mètre sur la carte. Un scan qui ne montre pas le sol garde le calage du précédent. À ne pas activer en terrain naturel ni sur un site à rampes : la rampe sur laquelle roule le robot serait mise à plat |
+| `below_floor_m` | avec `sensor_height_m` : les retours plus bas que cette profondeur (0,15 m) sous le plan du sol, plus ce que `ground_max_rise_deg` ajoute avec la distance, sont écartés du scan. Un sol brillant renvoie le reflet des murs et du plafond, placé sous le sol : 10 % du scan du Scout. Le prix : un vrai vide (marche descendante, quai) n'est plus vu ; il reste inconnu sur la carte, donc non franchissable, sauf s'il est plus étroit que ce que la carte comble (`gap_fill_m`) |
 | `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
 | `body` | le gabarit du modèle de robot dans `bodies.json` (`hunter_2`, `scout_2`, `unitree_a2`) : le robot en reçoit toutes les clés, celles écrites dans son entrée passent devant |
 | `robot_radius_m`, `body_radius_m`, `safety_m`, `width_m` | taille du robot pour la carte : cercle autour de lui, cercles d'un robot voiture, distance gardée aux obstacles au-delà, largeur (couloir des contrôles en direct). À défaut, ceux de `exploration` |
@@ -306,7 +309,8 @@ Ce qui a été vu sur le vrai robot :
   rampe de plus de 0,5° est un obstacle pour ce robot.
 - Vu sur ces données réelles, non corrigé :
   - un sol brillant renvoie des points sous le sol (le reflet des murs) ; ils ne sont
-    plus classés sol, mais restent dans la carte ;
+    plus classés sol, mais restent dans la carte (`below_floor_m` les écarte : réglé sur
+    le Scout, pas sur le Patrol) ;
   - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demandait une
     allée de 1,4 m : le robot (0,75 m de large) refusait des passages où il tiendrait, par
     exemple entre un autre robot garé et le garde-corps vitré du hall. Depuis le 3 déc. 2026,
@@ -322,6 +326,51 @@ Ce qui a été vu sur le vrai robot :
     la nappe la plus basse (0,47 m à 1 m, 0,2 m à 2 m) ;
   - les personnes qui passent laissent une trace « dynamique » dans la carte, et comptent
     comme obstacles tant qu'elles sont là.
+## Le Scout (AgileX Scout 2.0, Zenoh)
+
+Réglages dans `robots.irl.json` (scène **IRL**). Un Ouster de 32 nappes à 0,41 m du
+sol, l'odométrie rko_lio, le nuage reçu à 2 Hz par le pont Zenoh du robot. Gabarit
+`scout_2` : cercle de 0,6 m (la demi-diagonale du châssis : il tourne sur place), plus
+0,05 m de sécurité ; il lui faut donc 1,3 m entre deux obstacles.
+
+Mesuré le 3 décembre 2026 sur deux enregistrements du robot à l'arrêt dans le hall
+(5 et 10 minutes, 1 827 scans), rejoués dans la vraie chaîne (scan → sol → carte) :
+
+- le repère de l'odométrie penche de 2,5° par rapport au sol, et flotte robot à
+  l'arrêt : ±5 cm en hauteur, jusqu'à 1° d'inclinaison. Le sol que montre le scan
+  donne la hauteur du lidar avec un écart-type de 1 mm sur le premier enregistrement,
+  de 5 mm sur le second ;
+- 10 % des retours sont sous le sol, jusqu'à 3 m de profondeur : le reflet des murs
+  et du plafond dans le sol brillant ;
+- le sol est vu directement de 1 m à 4 m pour l'essentiel (près de 90 % de ses
+  retours), surtout devant le robot, presque pas derrière lui, et presque plus au-delà
+  de 10 m ;
+- un scan sur les 1 827 porte quatre retours à 402 m ; tous les autres s'arrêtent à
+  26,4 m.
+
+| | Avant | Avec `level_floor`, `below_floor_m`, `max_range_m` et les limites de sol |
+|---|---|---|
+| Vrai sol reconnu | 74 à 76 % | 99,9 % |
+| Points d'objets (plus de 15 cm) pris pour du sol, par scan | 610 à 640 | 0 |
+| Reflets pris pour du sol, par scan | 22 à 25 | 10 à 17 |
+| Hauteur du sol sur la carte (1 % à 99 % des cellules) | étalée sur 6 à 7 m | dans 0,25 m |
+| Cellules « Pente » sur le sol plat | 5 à 17 m² | aucune |
+| Grille de la carte, temps d'un calcul (premier enregistrement, 200 scans) | 388 m × 170 m, 73 ms | 36 m × 27 m, 6 ms |
+
+Ce que cela ne dit pas, et ce qui reste :
+
+- **rien n'a été vérifié en roulant** : les deux enregistrements sont à l'arrêt, des
+  personnes autour du robot. Le calage de chaque scan sur le sol est fait pour tenir
+  quand l'odométrie dérive en hauteur ou en inclinaison, mais ce n'est pas mesuré ;
+- le robot ne connaît le sol qu'à 4 m autour de lui : envoyé plus loin, il avance
+  jusqu'au bord du terrain connu, puis repart quand la carte s'ouvre ;
+- pas de correction du tour de lidar pour une source Zenoh (`deskew` n'existe que pour
+  ROS 2) : en tournant à 0,5 rad/s, un mur à 5 m se décale de 25 cm d'un bout du tour à
+  l'autre ;
+- 2 scans par seconde : à 0,3 m/s le robot parcourt 15 cm entre deux scans ;
+- `below_floor_m` écarte aussi les retours d'un vrai vide (marche descendante, quai) :
+  il reste inconnu, donc fermé, mais n'est plus signalé comme obstacle.
+
 ## Limites connues
 
 - Pas de fermeture de boucle : une odométrie qui dérive lentement déforme la carte

@@ -7,6 +7,7 @@ et les classes vues par la caméra.
 | Fichier | Rôle |
 |---|---|
 | `terrain_ground.py` | Détection du sol (méthode par défaut) |
+| `floor.py` | Le sol d'un hall : chaque scan posé sur le sol qu'il montre, reflets sous le sol écartés |
 | `native.cpp`, `native_backend.py` | Carte en mémoire, écrite en C++ : points, votes dynamiques, élévation, obstacles, plus court chemin |
 | `objects.py` | Regroupement des points dynamiques en objets, et suivi |
 | `consistency.py` | Contrôle des scans avant insertion, recalage sur la carte, comparaison entre robots |
@@ -37,6 +38,20 @@ Le terrain est suivi depuis le robot vers l'extérieur, au lieu d'ajuster un pla
    un point est du sol aussi, sauf si sa colonne de 20 cm contient un corps plus
    haut (jambes, roue, pied de mur). Sans cela, l'herbe passe d'une classe à
    l'autre d'un scan au suivant et finit classée « dynamique ».
+
+Sur un sol construit, deux limites s'ajoutent (`ground_max_rise_deg`,
+`ground_rise_margin_m`, `ground_floor_band_m` : voir le tableau des réglages à la
+racine). Elles comparent chaque retour au plan sous le robot, donc demandent une
+carte de niveau : c'est le rôle de `floor.py` (`"level_floor": true`). À chaque scan,
+`level_move` ajuste un plan sur les retours à moins de 5 m du lidar, près de la
+hauteur de montage (`sensor_height_m`) : trois passes, à 10 cm plus 5 % de la
+distance, puis 4 cm, puis 2 cm du plan trouvé ; refusé s'il compte moins de 150
+points, s'ils tiennent sur une ligne, s'il penche de plus de 4° par rapport au robot
+ou s'il est à plus de 8 cm de la hauteur de montage. Le scan est alors tourné et
+décalé pour que ce plan soit à plat, à la hauteur 0 ; un scan sans sol garde le calage
+du précédent, et le tout premier, à défaut, l'axe vertical du robot. `above_floor`
+écarte ensuite les retours sous le sol (`below_floor_m`), les reflets d'un sol
+brillant. Mesures sur le Scout : README à la racine, « Le Scout ».
 
 `"ground_method": "stage"` choisit la méthode du rapport (normales par ACP et votes
 angulaires, `stage/ground.py`) ; elle demande des voisinages denses et perd le sol

@@ -36,6 +36,17 @@
       "history_seconds": 10,
       "history_max_scans": 120,
       "min_range_m": 0.7,
+      "max_range_m": 40,
+      "body": "scout_2",
+      "safety_m": 0.05,
+      "height_m": 0.8,
+      "sensor_height_m": 0.41,
+      "level_floor": true,
+      "below_floor_m": 0.15,
+      "ground_max_rise_deg": 0.5,
+      "ground_rise_margin_m": 0.04,
+      "ground_floor_band_m": 0.15,
+      "elevation_cell_m": 0.125,
       "cmd_vel_topic": "cmd_vel",
       "explore": true
     }
@@ -45,8 +56,6 @@
     "speed_mps": 0.3,
     "turn_rps": 0.5,
     "radius_m": 20,
-    "robot_radius_m": 0.45,
-    "safety_m": 0.1,
     "margin_m": 0.5,
     "blind_radius_m": 1.2
   }
