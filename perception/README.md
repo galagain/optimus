@@ -101,6 +101,19 @@ Une `SpatialCache` par robot, mise à jour à chaque scan par `update()`.
   derniers disent à eux seuls : la hauteur la plus basse sur laquelle ils
   s'accordent, et une évidence calculée comme `live` mais partie de zéro au plus
   ancien de ces scans. C'est la matière de la vue de chaque robot.
+- **Tranches de hauteur** : les deux évidences, comptées aussi séparément dans huit
+  tranches au-dessus du sol local (0,10 / 0,20 / 0,35 / 0,50 / 0,70 / 1,00 / 1,30 /
+  1,80 / 2,50 m, `kSliceEdges`), pour que chaque robot lise ce qui le gêne (`max_step_m`,
+  `height_m` ; exploration) : le Patrol s'arrête devant un câble de 0,15 m que la bande
+  unique ne voit pas, un quadrupède passe sous une table. Mêmes règles, tranche par
+  tranche : `live` monte et descend scan à scan, ce qui reste demande 2 s de retours dans
+  la colonne, et un rayon qui traverse l'endroit les efface. Sans sol connu autour, un
+  retour plus bas que le capteur compte dans toutes les tranches : un obstacle pour tous.
+  `columns(score)` les rend en masques (bit k : tranche k au moins à `score`) ;
+  `local_columns(n, score)` aussi, pour la vue locale.
+- **Vu à travers** : seules les colonnes qui ont une évidence sont visitées (l'ensemble
+  `standing`), et non plus toutes celles d'un carré de 60 m de côté à chaque scan
+  (58 000 recherches avec des cases de 25 cm, 231 000 avec des cases de 12,5 cm).
 - **Correction du sol** (`ground_refine`) : un point « sol » 0,5 m au-dessus du
   terrain déjà établi est retiré, un point posé dessus est ajouté.
 - **Publication** : à l'instantané, ce qui a été enregistré à hauteur de corps là où

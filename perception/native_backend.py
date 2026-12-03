@@ -10,6 +10,18 @@ INT64 = np.ctypeslib.ndpointer(dtype=np.int64, flags='C_CONTIGUOUS')
 UINT64 = np.ctypeslib.ndpointer(dtype=np.uint64, flags='C_CONTIGUOUS')
 UINT8 = np.ctypeslib.ndpointer(dtype=np.uint8, flags='C_CONTIGUOUS')
 FLOAT = np.ctypeslib.ndpointer(dtype=np.float32, flags='C_CONTIGUOUS')
+# Height slices of the elevation columns, metres above the ground (native.cpp,
+# kSliceEdges). In a row of `columns`: SLICE_STAY_FIELD holds the slices (bit k for slice
+# k) where something stays, SLICE_LIVE_FIELD those where something stands now, and
+# SLICE_AGE_FIELD how long ago the robot last found returns in a slice. In a row of
+# `local_columns`: LOCAL_STANDING_FIELD the slices where its last scans found something
+# standing, LOCAL_HIT_FIELD those where any of them found returns.
+SLICE_EDGES_M = (0.10, 0.20, 0.35, 0.50, 0.70, 1.00, 1.30, 1.80, 2.50)
+SLICE_STAY_FIELD, SLICE_LIVE_FIELD, SLICE_AGE_FIELD = 9, 10, 11
+COLUMN_FIELDS = 12
+LOCAL_STANDING_FIELD, LOCAL_HIT_FIELD = 6, 7
+LOCAL_FIELDS = 8
+SCORE = 3                # default evidence (0..8) from which a slice counts (obstacle_score)
 LIB.angular_votes.argtypes = [DOUBLE, INT64, ctypes.c_int, INT64, ctypes.c_int,
                               ctypes.c_double, UINT8]
 LIB.angular_votes.restype = None
@@ -32,7 +44,7 @@ LIB.elevation_size.argtypes = [ctypes.c_void_p]
 LIB.elevation_size.restype = ctypes.c_size_t
 LIB.elevation_snapshot.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
 LIB.elevation_snapshot.restype = ctypes.c_size_t
-LIB.elevation_columns.argtypes = [ctypes.c_void_p, FLOAT, ctypes.c_size_t]
+LIB.elevation_columns.argtypes = [ctypes.c_void_p, ctypes.c_int, FLOAT, ctypes.c_size_t]
 LIB.elevation_columns.restype = ctypes.c_size_t
 INT32 = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
 LIB.grid_dijkstra.argtypes = [FLOAT, ctypes.c_int, ctypes.c_int, ctypes.c_int, FLOAT, INT32]
@@ -48,7 +60,7 @@ LIB.elevation_ground.argtypes = [ctypes.c_void_p, DOUBLE, ctypes.c_int, ctypes.c
 LIB.elevation_ground.restype = None
 LIB.local_size.argtypes = [ctypes.c_void_p]
 LIB.local_size.restype = ctypes.c_size_t
-LIB.local_columns.argtypes = [ctypes.c_void_p, ctypes.c_int, FLOAT, ctypes.c_size_t]
+LIB.local_columns.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, FLOAT, ctypes.c_size_t]
 LIB.local_columns.restype = ctypes.c_size_t
 
 
@@ -145,10 +157,15 @@ class SpatialCache:
     def import_columns(self, rows):
         """Elevation columns from a moved map: the rows of `columns`, x and y in metres."""
         self.alive()
-        rows = np.ascontiguousarray(rows, dtype=np.float32)
-        if rows.ndim != 2 or rows.shape[1] != 9:
-            raise ValueError('Elevation columns have 9 values')
-        LIB.elevation_import(self.handle, rows, len(rows))
+        rows = np.asarray(rows, dtype=np.float32)
+        if rows.ndim != 2 or rows.shape[1] not in (9, COLUMN_FIELDS):
+            raise ValueError(f'Elevation columns have 9 or {COLUMN_FIELDS} values')
+        if rows.shape[1] == 9:       # a map without slices
+            full = np.zeros((len(rows), COLUMN_FIELDS), dtype=np.float32)
+            full[:, :9] = rows
+            full[:, SLICE_AGE_FIELD] = np.inf
+            rows = full
+        LIB.elevation_import(self.handle, np.ascontiguousarray(rows), len(rows))
 
     def clear_columns(self, cells, stamp):
         """Columns (N×2 integer x, y) that another robot saw clear at `stamp`."""
@@ -181,28 +198,33 @@ class SpatialCache:
             LIB.elevation_ground(self.handle, xy, len(xy), radius, output)
         return output
 
-    def local_columns(self, scans):
-        """N×6 float32, what the last `scans` scans alone say of the columns within
-        16 m of the sensor (native.cpp, local_columns): column x index, y index, ground
-        height (NaN when these scans did not see the ground there), scans that saw it,
-        obstacle evidence (0..8), scans that found something standing there. Nothing of
-        what the map has piled up before these scans is in it."""
+    def local_columns(self, scans, score=SCORE):
+        """N×LOCAL_FIELDS float32, what the last `scans` scans alone say of the columns
+        within 16 m of the sensor (native.cpp, local_columns): column x index, y index,
+        ground height (NaN when these scans did not see the ground there), scans that saw
+        it, obstacle evidence (0..8), scans that found something standing there, then the
+        slices where two of them or more found something standing (evidence of at least
+        `score`) and those where any found returns. Nothing of what the map has piled up
+        before these scans is in it."""
         self.alive()
         capacity = LIB.local_size(self.handle)
-        output = np.empty((capacity, 6), dtype=np.float32)
-        size = LIB.local_columns(self.handle, int(scans), output, capacity)
+        output = np.empty((capacity, LOCAL_FIELDS), dtype=np.float32)
+        size = LIB.local_columns(self.handle, int(scans), int(score), output, capacity)
         return output[:size]
 
-    def columns(self):
-        """N×9 float32 for the traversability map every robot shares: column x index,
-        y index, ground height (NaN unknown), ground observations, evidence (0..8) that
-        something stays in the way, top, sensor time of the last look at the column,
-        evidence (0..8) that something stands there now, whatever it is, and how many
-        seconds ago this robot last found something there (inf: never)."""
+    def columns(self, score=SCORE):
+        """N×COLUMN_FIELDS float32 for the traversability map every robot shares: column
+        x index, y index, ground height (NaN unknown), ground observations, evidence (0..8)
+        that something stays in the way, top, sensor time of the last look at the column,
+        evidence (0..8) that something stands there now, whatever it is, how many seconds
+        ago this robot last found something there (inf: never), then the same by height
+        slice: the slices (bit k for slice k of SLICE_EDGES_M) whose evidence that
+        something stays reaches `score`, those whose evidence that something stands there
+        now does, and how many seconds ago it last found returns in a slice."""
         self.alive()
         capacity = LIB.elevation_size(self.handle)
-        output = np.empty((capacity, 9), dtype=np.float32)
-        size = LIB.elevation_columns(self.handle, output, capacity)
+        output = np.empty((capacity, COLUMN_FIELDS), dtype=np.float32)
+        size = LIB.elevation_columns(self.handle, int(score), output, capacity)
         return output[:size]
 
     def elevation(self):

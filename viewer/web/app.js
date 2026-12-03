@@ -11,6 +11,7 @@ let robots = [], focus = null;      // focus: the robot being followed, or null 
 let selected = null;                // the robot picked to be sent somewhere: the next click on the map is its order
 let mode = 'classes', connected = false, framed = false;
 let follow = true, aim = null;      // camera: follows the map until the user moves it
+let assistantOn = true;             // the voice assistant is served (OPTIMUS_ASSISTANT)
 let spectator = false;              // viewing from another machine that is not an operator: nothing to command
 let remote = false;                 // viewing from another machine, operator or not: lighter data, asked less often
 let scene = null, switching = false; // what the server shows: the 'live' robots or one of the local demos
@@ -18,6 +19,7 @@ let sceneList = [];                 // the scenes the server offers: [{id, label
 let mission = null;                 // exploration: tasks, zones, state (from /api/state)
 let watch = null;                   // surveillance of a post: perimeter and contacts, when the scene has one
 let missionRows = null, missionMesh = null, missionVersion = 0, missionLoading = false;
+let missionFor = null;              // the robot whose body the exploration map is drawn for
 let minimap = null;                 // the raster shown top right, with its screen-to-world mapping
 const rasters = {};                 // minimap rasters, rebuilt only when their data changes
 let listed = false;                 // robot list shown (click on the title)
@@ -418,13 +420,18 @@ function tasks(now) {
   ctx.restore();
 }
 async function loadMission() {
-  if (missionLoading || !mission?.map_version || mission.map_version === missionVersion) return;
+  // The map of the robot picked on the page: each robot sees the ground as its body can
+  // drive it (a quadruped passes under a table that stops the Patrol).
+  const robot = selected;
+  const fresh = mission?.map_version === missionVersion && robot === missionFor;
+  if (missionLoading || !mission?.map_version || fresh) return;
   missionLoading = true;
   try {
-    const response = await fetch('/api/explore/map', {signal: AbortSignal.timeout(10000)});
+    const query = robot ? `?robot=${encodeURIComponent(robot)}` : '';
+    const response = await fetch(`/api/explore/map${query}`, {signal: AbortSignal.timeout(10000)});
     const version = Number(response.headers.get('X-Version')), buffer = await response.arrayBuffer();
     if (response.ok && buffer.byteLength % 16 === 0) {
-      missionRows = new Float32Array(buffer); missionVersion = version;
+      missionRows = new Float32Array(buffer); missionVersion = version; missionFor = robot;
       if (mode === 'explore') missionMesh = terrainMesh(missionRows, mission.cell || .25, true);
       else missionMesh = null;   // rebuilt when the exploration view is opened
       requestDraw();
@@ -543,19 +550,20 @@ function bounds(tables) {
 }
 function missionRaster() {
   if (!missionRows?.length) return null;
-  if (rasters.mission?.key === missionVersion) return rasters.mission;
+  if (rasters.mission?.rows === missionRows) return rasters.mission;
   const rows = missionRows, {x0, y0, y1, step, w, h} = bounds([rows]);
   const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
   const image = canvas.getContext('2d').createImageData(w, h), px = image.data;
   for (let i = 0; i < rows.length; i += 4) {
     const index = ((h - 1 - Math.floor((rows[i + 1] - y0) / step)) * w + Math.floor((rows[i] - x0) / step)) * 4;
     // Frontiers and obstacles win over free cells when several fall in one pixel.
-    if (px[index + 3] && rows[i + 3] < 3) continue;
+    const passable = rows[i + 3] < 3 || rows[i + 3] >= 6;
+    if (px[index + 3] && passable) continue;
     const color = TRAVERSE_RGB[rows[i + 3]] || TRAVERSE_RGB[1];
     px[index] = color[0]; px[index + 1] = color[1]; px[index + 2] = color[2]; px[index + 3] = 255;
   }
   canvas.getContext('2d').putImageData(image, 0, 0);
-  return (rasters.mission = {key: missionVersion, canvas, cell: mission?.cell || .25, step, x0, y1, w, h});
+  return (rasters.mission = {rows, canvas, cell: mission?.cell || .25, step, x0, y1, w, h});
 }
 function elevationRaster(visible) {
   const sources = visible.filter(r => r.elevationRows?.length);
@@ -992,7 +1000,9 @@ function refresh() {
   const button = $('explore');
   button.hidden = !mission?.available || spectator;
   $('reset').hidden = spectator;      // only the machine that runs the viewer commands
-  $('talk').parentElement.hidden = spectator;        // the assistant gives orders: not for a spectator (assistant.js)
+  // The assistant gives orders: not for a spectator (assistant.js), nor where it is off (OPTIMUS_ASSISTANT=0).
+  $('talk').parentElement.hidden = spectator || !assistantOn;
+  if (!assistantOn) $('assistant').hidden = true;
   if (spectator) $('assistant').hidden = true;
   button.parentElement.hidden = button.hidden;      // no empty group, no stray separator
   $('title').title = spectator ? 'Afficher ou masquer les robots — vous êtes spectateur, en lecture seule' : 'Afficher ou masquer les robots';
@@ -1106,6 +1116,7 @@ async function poll() {
     mission = state.exploration || null;
     spectator = state.viewer?.local === false;
     remote = state.viewer?.light === true;
+    assistantOn = state.viewer?.assistant !== false;
     sceneList = state.scenes || [];
     if (scene !== null && state.scene !== scene) forget();     // other robots, another world: start clean
     if (state.scene !== scene) { scene = state.scene; mode = scene === 'demo' ? 'explore' : 'classes'; }

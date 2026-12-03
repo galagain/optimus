@@ -68,6 +68,14 @@ colonnes d'élévation de tous les robots recalés.
   de `max_slope_deg` (22°) sur un mètre.
 - **Libre** : exploré, à plus de `robot_radius_m + safety_m` (0,75 m) de tout
   obstacle. Le coût de passage monte près des obstacles et sur les pentes.
+- **Un robot, sa carte** : obstacles, pentes, marge et coût dépendent du gabarit du robot
+  (`robot_body` ; `bodies.json` et la section « Gabarits » du README principal). Le sol,
+  l'exploré et les zones inconnues sont communs ; chaque gabarit a sa vue
+  (`grid.views`), et les frontières de la carte sont celles de tous les gabarits : une zone
+  que seul le quadrupède atteint (sous des tables) lui revient. Distances en cases de
+  25 cm, mesurées de centre à centre : dans une allée droite, une marge de 0,55 m ou de
+  0,70 m demande les mêmes trois cases libres de chaque côté du milieu ; entre des
+  obstacles isolés, la plus petite ouvre des passages.
 - **Frontière** : cellule libre au bord d'une zone inconnue d'au moins 3 m².
 
 Deux règles évitent de tourner en rond :
@@ -214,14 +222,17 @@ Réglages, sur le robot dans `robots.json` :
 | `reverse_speed_mps` | 0,25 | vitesse en marche arrière |
 | `body_circles_m` | un cercle, au milieu | centres des cercles qui couvrent le corps, en mètres devant l'essieu arrière (Patrol : 0, 0,325 et 0,65). Chaque pose d'un trajet doit avoir tous ses cercles sur des cellules libres |
 
-`body_radius_m` (réglage de `exploration`, 0,45 pour le Patrol) est le rayon de ces
-cercles : la carte tient alors les obstacles à `body_radius_m` + `safety_m` (0,70 m) au
+`body_radius_m` (gabarit du robot, 0,45 pour le Patrol) est le rayon de ces
+cercles : la carte tient alors les obstacles à `body_radius_m` + `safety_m` (0,70 m avec
+0,25 m de sécurité ; 0,55 m avec les 0,10 m du Patrol depuis le 3 déc. 2026) au
 lieu de `robot_radius_m` + `safety_m` (0,90 m). Un seul cercle autour du milieu d'un robot
 long de 0,98 m et large de 0,745 m demande 0,9 m de chaque côté : dans l'allée de 2 m où le
 Patrol se trouvait le 2 décembre 2026, aucune zone à explorer n'était atteignable (4 m² de
 terrain libre autour de lui) ; avec 0,70 m, 15 m² et les deux bouts de l'allée. Trois
-cercles de 0,45 m couvrent le châssis (vérifié par un test). `robot_radius_m` garde ses
-autres usages : terrain parcouru, couloir surveillé devant le robot, distance entre robots.
+cercles de 0,45 m couvrent le châssis, roues avant braquées comprises (le châssis droit est
+vérifié par un test). `robot_radius_m` garde ses autres usages : terrain parcouru, longueur
+du couloir surveillé devant le robot, distance entre robots ; la largeur de ce couloir est
+`width_m` / 2 + `safety_m` quand `width_m` est donné.
 Réglage de robots voiture seulement : un robot qui tourne sur place suit le plus court
 chemin de la grille, pensé pour un seul cercle.
 
