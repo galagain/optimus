@@ -177,7 +177,10 @@ s'ouvre, jusqu'à `patience_s`.
   robots sont des disques interdits), puis suppression des coins inutiles.
 - **Conduite** (`drive`) : poursuite pure. Le robot vise le point du trajet situé à
   `lookahead_m` (1,2 m), pivote sur place si l'écart de cap dépasse 0,9 rad, sinon
-  avance à `speed_mps` en corrigeant, jusqu'à `turn_rps` de lacet.
+  avance à `speed_mps` en corrigeant, jusqu'à `turn_rps` de lacet. Un robot rapide
+  vise plus loin : au moins `lookahead_s` (0,8 s) de trajet à sa vitesse, soit 2 m à
+  2,5 m/s ; jusqu'à 1,5 m/s rien ne change. Chaque robot peut avoir sa propre
+  vitesse (`speed_mps` dans son entrée de `robots.json`).
 - **Passages étroits** (gabarit avec `pass_radius_m`). Le trajet franchit un passage
   étroit sur **une seule ligne droite** : celle qui reste le plus loin de ses bords
   (`narrow_line`), commencée 1 m avant et finie 1 m après, là où le robot a la place de

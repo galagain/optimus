@@ -61,7 +61,8 @@
       "history_max_scans": 120,
       "cmd_vel_topic": "cmd_vel",
       "cmd_vel_alone": true,
-      "explore": true
+      "explore": true,
+      "speed_mps": 2.5
     },
     {
       "id": "sim-a2",
@@ -95,7 +96,8 @@
       "history_max_scans": 120,
       "cmd_vel_topic": "cmd_vel",
       "cmd_vel_alone": true,
-      "explore": true
+      "explore": true,
+      "speed_mps": 1.5
     },
     {
       "id": "sim-patrol",
@@ -132,7 +134,7 @@
   "ground_workers": 3,
   "exploration": {
     "speed_mps": 1.5,
-    "turn_rps": 1.8,
+    "turn_rps": 2.0,
     "radius_m": 40
   }
 }

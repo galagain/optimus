@@ -64,9 +64,18 @@ le `tf_static` global, des nuages à environ 5 Hz. Elle tourne à 0,2 × le temp
 (0,16 mesuré le 3 décembre 2026 sur `clock`) et **garde la dernière commande de
 vitesse reçue**. Les vitesses de `robots.json` sont celles du robot dans la
 simulation : à l'écran il avance six fois moins vite (1,5 m/s demandé, 0,23 m/s
-vu), d'où des vitesses proches du maximum des robots (`"exploration"` : 1,5 m/s,
-1,8 rad/s ; mesuré ce jour-là en exploration : 1,2 à 1,35 m/s réels pour le Scout,
-1,0 à 1,3 pour l'A2). Le Scout simulé a le gabarit `scout_2` sans ses passages
+vu), d'où des vitesses au maximum de ce que chaque robot simulé tient, mesuré par
+paliers ce jour-là sur son odométrie (`speed_mps` de chaque robot, `turn_rps` 2,0) :
+
+| robot | demandé | obtenu en ligne droite | tenue |
+|---|---|---|---|
+| Scout | 1,5 / 2,0 / 2,5 m/s | 1,49 / 2,00 / 2,49 m/s | inclinaison max 12° / 14° / 15° |
+| Scout | 3,0 m/s | — | cabré à 64°, retombé sur ses roues : trop |
+| A2 | 1,5 / 2,0 m/s | 1,3 / 1,25 m/s | sa marche plafonne à 1,3 m/s |
+
+D'où 2,5 m/s pour le Scout (2,0 laisse plus de marge sur terrain bosselé) et 1,5
+pour l'A2. En exploration, virages et pivots compris, cela fait 1,25 m/s de moyenne
+pour le Scout (0,21 à l'écran) et 0,85 pour l'A2 (0,15). Le Scout simulé a le gabarit `scout_2` sans ses passages
 étroits (`"pass_radius_m": null` dans son entrée) : leur conduite est plafonnée à
 0,25 m/s, soit 0,04 m/s à l'écran, et il y passait plus d'une minute d'affilée.
 Retirer cette ligne pour répéter les passages étroits en simulation. Sa configuration change parfois

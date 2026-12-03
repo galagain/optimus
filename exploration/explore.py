@@ -112,6 +112,8 @@ DEFAULTS = dict(
     speed_mps=0.8,
     turn_rps=0.8,
     lookahead_m=1.2,
+    lookahead_s=0.8,         # ... and at least this long ahead at its speed: 2.4 m at 3 m/s, where
+                             # 1.2 m is 0.4 s of travel and the robot swings from side to side
     giveway_min_height_m=0.0,  # moving objects lower than this do not make a robot wait
 )
 
@@ -2175,12 +2177,14 @@ class Explorer:
         if view is not None and getattr(view, 'lethal', None) is None:
             view = None
         narrow = view is not None and narrow_here(view, points, nearest, x, y, turn_room_m(task.body, view.cell))
+        speed = worker.config.get('speed_mps', config['speed_mps'])   # each robot its own, if given
         if narrow:
             target = point_ahead(points, x, y, NARROW_LOOKAHEAD_M)
         else:
+            lookahead = max(config['lookahead_m'], config['lookahead_s']*speed)
             target = points[-1]
             for k in range(nearest, len(points)):
-                if math.hypot(points[k][0]-x, points[k][1]-y) >= config['lookahead_m']:
+                if math.hypot(points[k][0]-x, points[k][1]-y) >= lookahead:
                     target = points[k]
                     break
         remaining = math.hypot(points[-1][0]-x, points[-1][1]-y)
@@ -2189,7 +2193,6 @@ class Explorer:
             return self.halt(task)
         heading = math.atan2(target[1]-y, target[0]-x)
         error = (heading-yaw+math.pi) % (2*math.pi)-math.pi
-        speed = worker.config.get('speed_mps', config['speed_mps'])   # each robot its own, if given
         no_room = cramped = False
         if narrow:
             # Checked there with its rectangle; anywhere else it drives as it always did.
