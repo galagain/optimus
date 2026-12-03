@@ -10,24 +10,111 @@
 Un `Explorer` pour toute la flotte, avec deux boucles : la **planification** (une
 fois par seconde) et la **conduite** (dix fois par seconde).
 
-## 1. La carte de traversabilité (`build_map`)
+## 1. Deux cartes : la carte commune (`build_map`) et la vue de chaque robot (`local_view`)
 
-Une seule carte 2D, en cellules de 25 cm, reconstruite à chaque cycle à partir des
+Deux questions, deux cartes.
+
+**Où aller ?** La **carte commune**, celle de toute la flotte, qui s'accumule et
+se garde : elle dit ce qui est exploré, où sont les frontières, et par où passer
+loin du robot. Elle ne retient que **ce qui reste** : le sol, et ce qui s'est tenu
+au même endroit deux secondes ([perception/README.md](../perception/README.md), § 2).
+Ce qu'un robot voit tenir quelque part y figure aussi **tant qu'il le voit**
+(`standing_s`, 3 s après le dernier retour) : un mur est sur la carte au premier
+regard, une voiture qui passe y traîne trois secondes de sillage, puis plus rien.
+
+**Où puis-je rouler maintenant ?** La **vue du robot** : dans un rayon de
+`local_radius_m` (10 m) autour de lui, ce que disent ses `local_scans` (15) derniers
+scans, et eux seuls.
+
+- Ce qui s'y tient compte **tout de suite**, quoi que ce soit (mobile ou non,
+  autre robot compris), dès que deux de ces scans l'ont touché.
+- Là où deux de ces scans ont vu le sol et aucun n'a rien trouvé dessus, **il n'y a
+  rien** pour le robot, même si la carte commune en a gardé une trace : rien ne
+  s'y accumule.
+- Les pentes viennent du sol vu par ces scans, là où ils en ont vu assez.
+- Ailleurs (sous le robot, derrière un mur, endroit à peine entrevu), et au-delà du
+  rayon, la vue est la carte commune : un muret trop bas et trop proche pour le
+  lidar reste là où il a été vu de loin, et un mur dont on voit le pied à chaque
+  scan mais la façade un scan sur trois reste un mur.
+
+Le trajet de chaque robot est cherché sur sa vue ; la page affiche la carte commune
+avec, autour de chaque robot, sa vue. `"local_radius_m": 0` revient à une seule
+carte.
+
+Jusqu'au 3 décembre 2026 il n'y avait qu'une carte pour les deux questions. Chaque
+retour de tout ce qui était passé y était écrit, et n'en était effacé que si un
+robot revoyait le sol au même endroit. Mesuré sur la démo 1 (`tools/evaluate_exploration.py`,
+7 min, trois robots) : 100 à 380 faux obstacles et 130 à 300 fausses pentes en
+permanence, presque tous sur le trajet des voitures et des piétons ; les routes se
+bordaient d'obstacles qui n'existaient pas et les robots n'avaient plus où aller.
+
+### La carte commune
+
+Une carte 2D, en cellules de 25 cm, reconstruite à chaque cycle à partir des
 colonnes d'élévation de tous les robots recalés.
 
 - **Fusion** : la hauteur du sol est la moyenne pondérée par le nombre
   d'observations. Pour l'évidence d'obstacle, c'est le robot qui a **regardé la
-  colonne en dernier** qui compte : ce qu'un robot a vu il y a une minute ne tient
-  pas contre ce qu'un autre voit maintenant, et le robot en retard efface son
-  évidence périmée.
+  colonne en dernier et qui a un avis** qui compte : ce qu'un robot a vu il y a une
+  minute ne tient pas contre ce qu'un autre voit maintenant, et le robot en retard
+  efface son évidence périmée. Un robot a un avis quand quelque chose est là pour
+  lui (resté, ou vu à l'instant) ou quand il voit qu'il n'y a rien ; le simple
+  souvenir d'un objet entrevu n'efface pas ce qu'un autre a établi.
 - **Exploré** : le sol y a été observé au moins deux fois, ou un robot y est passé.
   Les trous étroits entre deux anneaux du LiDAR sont comblés ; le disque aveugle
   sous le robot (2,6 m) est supposé libre.
 - **Obstacle** : évidence d'au moins 3 (voir
   [perception/README.md](../perception/README.md)). **Pente** : terrain lissé à plus
   de `max_slope_deg` (22°) sur un mètre.
+- **Ce que le LiDAR trouve reste sur la carte, y compris là où le robot est déjà
+  passé** : seules ses données disent si la chose est encore là (`passages`).
+  Jusqu'au 3 déc. 2026, tout ce qui était à moins du rayon du robot de sa trace
+  entière, et à moins d'un mètre de lui, était effacé à chaque carte : sur le Patrol,
+  un objet de 0,43 m de haut posé dans une allée déjà roulée était lu « libre » à 6 m
+  (mesuré : 0 case obstacle sur 5 près de la trace, 10 sur 11 ailleurs), et ce qui
+  passait sous l'anneau le plus bas de son LiDAR (un objet de 0,4 m : à moins de
+  0,5 m du pare-chocs) disparaissait au moment où seule la carte le savait encore là.
+  Deux choses ne sont pas des obstacles : ce que les colonnes d'un robot gardent sous
+  sa propre carrosserie à l'instant (il y est), et ce que le LiDAR d'un **autre**
+  robot trouve là où celui-ci se tient, ou a trouvé sur son passage jusqu'à 5 s après
+  (`OTHER_BODY_S`) : sa carrosserie. La trace est datée pour cela (`trail_stamps`).
+  Limite : un objet apparu moins de quelques secondes avant de passer sous l'anneau
+  n'a pas le temps de « rester » et s'efface au bout de `standing_s`.
+- **Sol absent** (`drops`, `void_mask`) : un escalier qui descend ne renvoie rien à
+  un LiDAR monté bas (l'anneau le plus bas du VLP-16 plonge à 15°, un escalier à 30°),
+  et le disque aveugle sous le robot était tenu pour du sol libre : à 2 m de la
+  première marche la carte disait l'escalier libre, et son bord était une frontière à
+  explorer. Pour un robot qui le demande (`drop_max_fall_deg`,
+  [perception/README.md](../perception/README.md) § 6), les endroits où ses rayons ont
+  traversé le plan du sol sont tenus pour du vide, `drop_keep_m` (0,15 m) autour
+  aussi : ni sol, ni zone à explorer, affichés comme une pente ; le robot s'en tient à
+  la même distance que d'un obstacle, et sa propre vue ne les rouvre pas. En direct,
+  un robot voiture s'arrête (« Vide devant — arrêt ») si sa carrosserie, posée sur le
+  prochain mètre de son trajet (`DROP_LOOK_M`), couvre un tel endroit, en avant comme
+  en arrière ; le plan suivant constate que le trajet ne tient plus. En simulation
+  (escalier de 31° approché à 1 m/s) : cage marquée dès 3 m avant la première marche,
+  0 case libre sur les 110 du haut de l'escalier à toute distance (60 à 2 m et 110 à
+  1 m avant). Pas d'arrêt en direct pour les robots qui tournent sur place.
+- **Marche arrière d'un robot voiture** : le LiDAR du Patrol est 0,275 m derrière son
+  milieu et ne donne rien à moins de 0,8 m (`blind_range_m`) : en arrière il ne voit
+  qu'à partir de 0,59 m derrière le pare-chocs, et le couloir du contrôle en direct
+  s'arrêtait à 0,61 m. Le contrôle regarde maintenant, le long du trajet, jusqu'à 0,4 m
+  au-delà de ce que le LiDAR ne voit pas (0,99 m derrière le pare-chocs ; rien ne
+  change en avant). Plus près, seule la carte sait : elle garde désormais ce que le
+  LiDAR a trouvé autour du robot (voir « Ce que le LiDAR trouve reste »). Limites : le
+  LiDAR ne voit derrière le robot que ce qui dépasse 0,53 m à 0,6 m du pare-chocs
+  (0,4 m à 1,05 m), et rien de ce qui arrive dans la zone aveugle sans avoir été vu
+  avant ; il n'y a pas de capteur arrière.
 - **Libre** : exploré, à plus de `robot_radius_m + safety_m` (0,75 m) de tout
   obstacle. Le coût de passage monte près des obstacles et sur les pentes.
+- **Un robot, sa carte** : obstacles, pentes, marge et coût dépendent du gabarit du robot
+  (`robot_body` ; `bodies.json` et la section « Gabarits » du README principal). Le sol,
+  l'exploré et les zones inconnues sont communs ; chaque gabarit a sa vue
+  (`grid.views`), et les frontières de la carte sont celles de tous les gabarits : une zone
+  que seul le quadrupède atteint (sous des tables) lui revient. Distances en cases de
+  25 cm, mesurées de centre à centre : dans une allée droite, une marge de 0,55 m ou de
+  0,70 m demande les mêmes trois cases libres de chaque côté du milieu ; entre des
+  obstacles isolés, la plus petite ouvre des passages.
 - **Frontière** : cellule libre au bord d'une zone inconnue d'au moins 3 m².
 
 Deux règles évitent de tourner en rond :
@@ -72,6 +159,17 @@ balaye. Une zone à explorer qui apparaît (une frontière découverte en chemin
 reprend la priorité. Un carré que le robot n'arrive pas à approcher est laissé
 pour un tour suivant.
 
+**Ordres pour un seul robot** (donnés par l'assistant, [assistant/](../assistant/README.md)).
+`park(robot)` l'arrête où il est, quoi que fassent les autres ; `explore(robot)` le met
+en exploration (si la flotte n'explorait pas, les autres restent à l'arrêt) ;
+`step(robot, distance_m, turn_deg)` lui fait faire un petit déplacement depuis où il est :
+la rotation d'abord, puis la ligne droite (négative : en marche arrière), 5 m et 360° au
+plus, à 0,4 m/s au plus. Ce déplacement se mesure sur l'odométrie du robot et n'est pas
+planifié sur la carte : seul le scan en direct l'arrête devant un obstacle, et il est
+abandonné s'il n'a pas pu finir en 45 s. Avec `then`, il s'ajoute à la suite de celui en
+cours. Un robot voiture ne tourne pas sur place : la rotation lui est refusée. Après un
+`step` ou un `park`, le robot attend un ordre (« À l'arrêt — attend un ordre »).
+
 **Ordre à la main** (`goto`, un robot choisi puis un clic sur la carte). Le robot
 quitte le partage des zones et des rondes — les autres continuent sans lui — et
 va à la cellule atteignable la plus proche du point demandé : le point lui-même
@@ -107,7 +205,10 @@ Le robot s'arrête de lui-même quand :
 - des retours du scan en direct se trouvent juste devant lui ; si cela dure, l'endroit
   est marqué et contourné ;
 - un objet mobile passe à moins de 2,5 m (les robots de la flotte ne comptent pas :
-  ils sont contournés) ;
+  ils sont contournés). `giveway_min_height_m` (0 ; 0,9 pour le Patrol) écarte les objets
+  plus bas : en roulant, 24 seulement des 200 objets « mobiles » du Patrol avaient la
+  taille d'une personne, les autres étaient des choses immobiles dont le contour bougeait.
+  Ce qui est vraiment sur son chemin l'arrête toujours (retours du scan juste devant) ;
 - il n'avance plus, ou ne pivote plus, malgré la commande : il recule et marque
   l'endroit.
 
@@ -119,36 +220,79 @@ sans vitesse d'avance comme un angle de braquage à l'arrêt : les roues tourner
 le robot ne bougerait jamais. Pour un robot marqué `"steering": "ackermann"`, les zones
 et la carte restent les mêmes ; le trajet et la conduite changent.
 
-**Trajet** (`car_planner.py`). Une recherche Hybrid A* sur la carte de coût : l'état est
-la pose de l'essieu arrière (x, y, cap), et depuis une pose le robot peut parcourir un
-arc de 0,5 m, en avant ou en arrière, tout droit ou braqué à fond d'un côté
-(`turn_radius_m`). Reculer coûte 2,5 fois plus cher qu'avancer et chaque changement de
-sens vaut 3 m : le robot ne recule que quand c'est la sortie. Le guide de la recherche
-est la distance de chaque cellule à l'objectif, obstacles compris (le Dijkstra natif,
-lancé depuis l'objectif) : elle suit donc le trajet de la grille là où une voiture
-passe, et ne cherche que là où il faut manœuvrer. Le corps du robot est vérifié comme
-ailleurs : un cercle autour de son milieu, `axle_to_centre_m` devant l'essieu.
+**Trajet** (`car_planner.py`, recherche dans `perception/native.cpp`, `car_route`). Une
+recherche Hybrid A* sur la carte de coût : l'état est la pose de l'essieu arrière (x, y,
+cap), et depuis une pose le robot peut parcourir un arc de 0,25 m, en avant ou en
+arrière, tout droit, à mi-braquage ou braqué à fond d'un côté (`turn_radius_m`). Reculer
+coûte 3,5 fois plus cher qu'avancer, chaque changement de sens vaut 3 m, et tourner le
+volant de la ligne droite au braquage à fond vaut 1 m : le robot ne recule que quand
+c'est la sortie, et un trajet ne zigzague pas pour rien. Le guide de la recherche est la
+distance de chaque cellule à l'objectif, obstacles compris (le Dijkstra natif, lancé
+depuis l'objectif) : elle suit donc le trajet de la grille là où une voiture passe, et ne
+cherche que là où il faut manœuvrer. Ce guide compte 1,3 fois (`GUIDE_WEIGHT`) : 2,7
+fois moins de poses essayées pour des trajets 0,7 % plus longs. Le corps du robot est
+vérifié comme ailleurs : ses cercles (`body_circles_m`) sur des cellules libres.
+
+Jusqu'au 3 déc. 2026 la recherche était en Python (environ 100 µs par pose, 1,8 s pour
+un trajet difficile du hall sur un portable) avec des arcs de 0,5 m, droits ou braqués à
+fond : les trajets alternaient les deux tous les 50 cm. En natif (2,6 µs par pose), 41
+trajets d'essai (allées de 1 m, cul-de-sac, slalom, carte réelle du hall) prennent 0,45 s
+au lieu de 7,5 s, le pire 85 ms au lieu de 1,8 s, et le volant bouge 2,5 fois moins le
+long d'un trajet.
 
 - Un trajet est gardé tant qu'il mène à l'objectif sur du terrain libre ; il n'est
   recalculé que si l'objectif bouge de plus d'un mètre, si un obstacle apparaît dessus
   ou si le robot s'en écarte. Sans cela le plan changerait à chaque seconde.
 - Un robot arrêté trop près d'un obstacle peut repartir : les cellules à moins de
   1,5 m de lui, seulement « trop proches » d'un obstacle, lui sont ouvertes à coût fort.
-- Aucune manœuvre trouvée (15 000 poses essayées au plus, environ 1 s sur un Orin) : la
+- Aucune manœuvre trouvée (60 000 poses essayées au plus, 0,2 s sur un portable ; sur
+  l'Orin .22, 3,5 µs par pose mesurés sur une recherche simple, donc du même ordre) : la
   zone est abandonnée, comme une zone qu'on n'arrive pas à approcher.
 
 **Conduite** (`car.py`). Le trajet est une suite d'arcs, chacun avec son sens de
-marche. Le robot suit l'arc sur lequel il se trouve : la courbure de l'arc, corrigée
-par l'écart latéral de l'essieu arrière et par l'écart de cap. La commande est toujours
-(vitesse, vitesse × courbure), jamais une rotation à l'arrêt. Au bout d'une branche il
-s'arrête une demi-seconde, puis repart dans l'autre sens. Viser un point devant
-(poursuite pure) ne suffit pas ici : dans un demi-tour en trois temps les branches font
-un mètre, et c'est le cap au bout de chacune qui compte.
+marche. Le robot suit l'arc sur lequel il se trouve : la courbure du trajet lue un peu
+devant lui (10 cm plus 0,4 s de route, le temps que mettent la pose et la direction à
+suivre), corrigée par l'écart latéral de l'essieu arrière et par l'écart de cap. En
+roulant, la commande est (vitesse, vitesse × courbure). La vitesse regarde devant : elle
+baisse avant le virage le plus serré de la seconde à venir, et avant l'arrêt d'une
+branche. Au bout d'une branche le robot s'arrête une demi-seconde au moins, puis repart
+dans l'autre sens. Viser un point devant (poursuite pure) ne suffit pas ici : dans un
+demi-tour en trois temps les branches font un mètre, et c'est le cap au bout de chacune
+qui compte.
+
+Un robot dont le pilote braque à l'arrêt (`steer_at_rest`, le Patrol : son `hunter_base`
+modifié lit la vitesse de lacet d'une commande sans vitesse comme un angle de braquage)
+tourne ses roues pour la branche suivante pendant cet arrêt, et avant la première
+branche d'un trajet pris à l'arrêt : la commande est alors (0, angle), le temps de
+tourner à 0,5 rad/s (`REST_STEER_RATE`, la vitesse réelle de la direction du Hunter n'est
+pas mesurée). Avec une direction lente (0,4 rad/s), partir roues encore de l'autre côté
+écartait le robot simulé de 37 cm au pire sur 41 trajets ; roues mises à l'arrêt, 6 cm.
+
+Mesuré le 3 déc. 2026 sur un Patrol simulé (direction limitée à 0,6 rad/s, vitesse en
+retard de 0,25 s, pose vieille de 0,15 s et bruitée de 1 cm), 41 trajets, à 0,4 m/s :
+l'écart au trajet passe de 8,8 cm en moyenne des pires (15,5 au pire) à 1,6 cm (6,1), et
+la marge la plus faible entre le corps et un obstacle de −9,7 cm (le robot touchait) à
++3,5 cm ; à 0,8 m/s, 2,2 cm (7,8) et +3,4 cm. Avant, la courbure était moyennée sur un
+mètre pour adoucir des trajets en dents de scie, et le robot coupait chaque virage. Rien
+de cela n'est encore roulé sur le vrai robot.
 
 Les arrêts du § 3 valent aussi, avec deux différences :
 
 - ce qui gêne est cherché dans le sens de la marche, donc derrière le robot quand il
-  recule ;
+  recule, et le long du trajet : le corps (un rectangle de la largeur du couloir) est posé
+  tous les 0,1 m sur la suite de la branche, à partir de la pose réelle du robot. Sur une
+  ligne droite c'est le couloir du § 3. Dans un virage, ce couloir droit regardait à
+  l'extérieur, où le robot ne va pas, et pas à l'intérieur, où passe son flanc ; près de
+  la main courante d'une balustrade vitrée, son coin accrochait la rampe dès que le cap
+  n'était pas parallèle (le Patrol, 3 déc. 2026 : retours à 0,35–0,42 m de l'axe, 1,1 à
+  1,2 m devant, « Obstacle devant » dans une allée libre). Le couloir s'arrête à la fin
+  de la branche, où le robot s'arrête ;
+- ce qui reste 3 s sur le passage est marqué là où sont les retours (un disque de 0,15 m
+  par carré de 0,1 m qui en contient) et non plus par un disque de 0,4 m autour de leur
+  milieu : avec les 0,45 m gardés aux obstacles, ce disque interdisait 0,85 m et fermait
+  une allée de 2 m pour une rampe frôlée. Une marque tombe dès que le robot qui l'a
+  posée, resté à moins de 0,5 m de là, n'y voit plus rien pendant 2 s (une personne
+  partie) ; sinon à son échéance (15 s, 2 min pour ce qui ne bouge pas) ;
 - un robot coincé ne recule pas à l'aveugle : l'endroit est marqué, son trajet
   abandonné, et le suivant part d'où il est, en arrière si c'est la sortie.
 
@@ -161,16 +305,26 @@ Réglages, sur le robot dans `robots.json` :
 | `full_lock_radius_m` | `turn_radius_m` | le plus petit rayon que fait le châssis (1,31 m pour le Hunter 2.0) : la marge entre les deux sert aux corrections |
 | `axle_to_centre_m` | 0,325 | distance de l'essieu arrière au milieu du robot. La pose que reçoit l'exploration est celle du milieu : sur le Patrol, dont le `base_link` est sous l'essieu arrière, `base_to_centre_m` fait le décalage à l'entrée |
 | `reverse_speed_mps` | 0,25 | vitesse en marche arrière |
-| `body_circles_m` | un cercle, au milieu | centres des cercles qui couvrent le corps, en mètres devant l'essieu arrière (Patrol : 0, 0,325 et 0,65). Chaque pose d'un trajet doit avoir tous ses cercles sur des cellules libres |
+| `steer_at_rest` | non | le pilote du châssis lit (0, angle) comme un angle de braquage à l'arrêt : les roues sont mises avant chaque branche. Demande `wheelbase_m` |
+| `wheelbase_m` | (aucun) | empattement (0,65 m pour le Hunter 2.0), pour passer d'une courbure à un angle de braquage |
+| `body_circles_m` | un cercle, au milieu | centres des cercles qui couvrent le corps, en mètres devant l'essieu arrière (Patrol : −0,02, 0,21, 0,44 et 0,67). Chaque pose d'un trajet doit avoir tous ses cercles sur des cellules libres |
 
-`body_radius_m` (réglage de `exploration`, 0,45 pour le Patrol) est le rayon de ces
-cercles : la carte tient alors les obstacles à `body_radius_m` + `safety_m` (0,70 m) au
+`body_radius_m` (gabarit du robot, 0,40 pour le Patrol) est le rayon de ces
+cercles : la carte tient alors les obstacles à `body_radius_m` + `safety_m` (0,45 m pour
+le Patrol : 0,40 + 0,05 depuis le 3 déc. 2026 ; 0,50 m avec les 0,10 m du gabarit
+`hunter_2`, en retirant `safety_m` de son entrée dans `robots.patrol.json`) au
 lieu de `robot_radius_m` + `safety_m` (0,90 m). Un seul cercle autour du milieu d'un robot
 long de 0,98 m et large de 0,745 m demande 0,9 m de chaque côté : dans l'allée de 2 m où le
 Patrol se trouvait le 2 décembre 2026, aucune zone à explorer n'était atteignable (4 m² de
-terrain libre autour de lui) ; avec 0,70 m, 15 m² et les deux bouts de l'allée. Trois
-cercles de 0,45 m couvrent le châssis (vérifié par un test). `robot_radius_m` garde ses
-autres usages : terrain parcouru, couloir surveillé devant le robot, distance entre robots.
+terrain libre autour de lui) ; avec 0,70 m, 15 m² et les deux bouts de l'allée. Quatre
+cercles de 0,40 m couvrent le châssis roues droites (vérifié par un test) ; à fond de
+braquage le coin d'une roue avant dépasse de 5 cm (0,449 m de l'axe), pris sur `safety_m` :
+avec 0,05 m il ne reste alors aucune marge à cet endroit. Les trois cercles de 0,45 m
+d'avant couvraient les roues braquées et tenaient les obstacles à 0,55 m : l'allée la plus
+étroite que le planificateur franchit (simulée, cases de 12,5 cm) passe de 1,25 m à 1,0 m
+entre obstacles, et sur la carte réelle du hall le terrain atteignable de 65 à 81 m². `robot_radius_m` garde ses autres usages : terrain parcouru, longueur
+du couloir surveillé devant le robot, distance entre robots ; la largeur de ce couloir est
+`width_m` / 2 + `safety_m` quand `width_m` est donné.
 Réglage de robots voiture seulement : un robot qui tourne sur place suit le plus court
 chemin de la grille, pensé pour un seul cercle.
 
@@ -215,6 +369,8 @@ suivre) ; rien n'a encore roulé sur le vrai robot.
 | `inspect_radius_m` | 3 | rayon tenu pour inspecté autour du trajet |
 | `patience_s` | 25 | temps sans progrès avant abandon d'une zone, ou d'un point donné à la main |
 | `goto_tolerance_m` | 0,4 | distance à laquelle un robot envoyé à la main s'arrête de son point |
+| `local_scans`, `local_radius_m` | 15 ; 10 | vue de chaque robot : nombre de ses derniers scans qui la font, et rayon autour de lui ; rayon 0 : la carte commune seule |
+| `standing_s` | 3 | carte commune : ce qu'un robot a vu tenir quelque part y figure ce temps-là après son dernier retour ; ensuite seul ce qui est resté 2 s est gardé |
 | `recheck_s` | 20 | période de comparaison des cartes entre robots |
 | `autostart` | non | part sans attendre le bouton (démo) |
 

@@ -1,0 +1,301 @@
+"""A robot's map handed from one Optimus to another (viewer/shared_map.py), the clock of
+the columns, and a robot placed next to another one."""
+import math
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from exploration.explore import Explorer
+from perception import native_backend
+from perception.native_backend import SpatialCache, column_time
+from viewer import shared_map
+from viewer.shared_map import MapMirror, RemoteWorker, export, read
+from viewer.stream_worker import RobotWorker, carry
+
+ROBOT = dict(id='far', name='Far', color='#fff', frame='odom', base_frame='base', elevation_cell_m=0.25)
+
+
+def floor(x_from, x_to, z=-0.9, step=0.1):
+    """A strip of floor, 4 m wide, from x_from to x_to."""
+    x, y = np.meshgrid(np.arange(x_from, x_to, step), np.arange(-2.0, 2.0, step))
+    return np.column_stack((x.ravel(), y.ravel(), np.full(x.size, z)))
+
+
+def post(x, y, height=1.2):
+    z = np.arange(-0.85, height-0.9, 0.05)
+    return np.column_stack((np.full(len(z), x), np.full(len(z), y), z))
+
+
+def feed(cache, points, ground_count, stamp):
+    points = np.asarray(points, dtype=np.float64)
+    ground = np.arange(len(points)) < ground_count
+    cache.update(points, points.copy(), ground, np.eye(3), np.zeros(3), stamp)
+
+
+def look(worker, x_from, x_to, stamp, times=6):
+    """The robot of `worker` looks several times at a strip of floor with a post on it."""
+    strip = floor(x_from, x_to)
+    scene = np.vstack((strip, post(x_from+1.0, 0.5)))
+    for index in range(times):
+        feed(worker.cache, scene, len(strip), stamp+index*0.1)
+    with worker.state_lock:
+        worker.scan_stamp = stamp+(times-1)*0.1
+        worker.completed_at = time.monotonic()
+
+
+def by_cell(rows):
+    order = np.lexsort((rows[:, 1], rows[:, 0]))
+    return rows[order]
+
+
+class ColumnClockTests(unittest.TestCase):
+    def test_a_simulated_time_is_kept_and_a_date_counted_from_the_start(self):
+        self.assertEqual(column_time(12.5), 12.5)
+        date = native_backend.CLOCK_ZERO_S+12.5
+        self.assertEqual(column_time(date), 12.5)
+
+    def test_two_looks_a_tenth_of_a_second_apart_differ_in_the_columns(self):
+        cache = SpatialCache(dict(elevation_cell_m=0.25))
+        try:
+            date = native_backend.CLOCK_ZERO_S+3600.0
+            feed(cache, floor(0.0, 2.0), 10**6, date)
+            first = float(cache.columns()[:, 6].max())
+            feed(cache, floor(0.0, 2.0), 10**6, date+0.1)
+            second = float(cache.columns()[:, 6].max())
+        finally:
+            cache.close()
+        self.assertAlmostEqual(first, 3600.0, places=2)
+        self.assertAlmostEqual(second-first, 0.1, places=2)
+
+
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = RobotWorker(dict(ROBOT), None)
+
+    def tearDown(self):
+        self.worker.stop()
+
+    def test_the_whole_map_then_only_what_was_looked_at_since(self):
+        worker = self.worker
+        look(worker, 0.0, 4.0, stamp=10.0)
+        with worker.state_lock:
+            worker.pose = [1.0, 2.0, 0.0, 0.5]
+            worker.trail, worker.trail_stamps = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0]], [9.0, 10.5]
+        meta, rows = read(*export(worker))
+        with worker.cache_lock:
+            held = worker.cache.columns()
+        self.assertTrue(meta['full'])
+        self.assertEqual(meta['count'], len(held))
+        self.assertEqual(meta['pose'], [1.0, 2.0, 0.0, 0.5])
+        self.assertEqual(meta['trail_ages'], [1.5, 0.0])
+        np.testing.assert_allclose(by_cell(rows)[:, :2], by_cell(held)[:, :2])
+        np.testing.assert_allclose(by_cell(rows)[:, 2], by_cell(held)[:, 2], atol=0.006)
+        for field in (4, 7, 9, 10):                                # what stands there, by slice too
+            np.testing.assert_array_equal(by_cell(rows)[:, field], by_cell(held)[:, field])
+        self.assertGreater(float(rows[:, 7].max()), 0)             # the post is in it
+        # Nothing looked at since: nothing to send.
+        again, none = read(*export(worker, since=meta['latest'], epoch=meta['epoch']))
+        self.assertFalse(again['full'])
+        self.assertEqual(len(none), 0)
+        # The robot looks farther: only that part comes.
+        look(worker, 3.0, 6.0, stamp=20.0)
+        later, fresh = read(*export(worker, since=meta['latest'], epoch=meta['epoch']))
+        self.assertFalse(later['full'])
+        self.assertGreater(len(fresh), 0)
+        self.assertLess(len(fresh), later['count']+len(held))
+        self.assertGreaterEqual(float(fresh[:, 0].min()), 3.0/0.25-1)
+        self.assertGreater(later['latest'], meta['latest'])
+
+    def test_another_generation_of_the_map_is_sent_whole(self):
+        worker = self.worker
+        look(worker, 0.0, 4.0, stamp=10.0)
+        meta, rows = read(*export(worker))
+        again, whole = read(*export(worker, since=meta['latest'], epoch=meta['epoch']+1))
+        self.assertTrue(again['full'])
+        self.assertEqual(len(whole), len(rows))
+
+
+class MirrorTests(unittest.TestCase):
+    def rows(self, cells, stamp, found_ago=np.inf, ground=0.0):
+        rows = np.zeros((len(cells), native_backend.COLUMN_FIELDS), dtype=np.float32)
+        rows[:, :2] = cells
+        rows[:, 2], rows[:, 3], rows[:, 6] = ground, 8, stamp
+        rows[:, 8] = rows[:, native_backend.SLICE_AGE_FIELD] = found_ago
+        return rows
+
+    def test_new_columns_replace_the_old_ones_and_the_rest_grows_older(self):
+        mirror = MapMirror(dict(elevation_cell_m=0.25))
+        mirror.merge(self.rows([(2, 0), (0, 0), (1, 0)], stamp=5.0, found_ago=1.0), 5.0, 0.0)
+        mirror.merge(self.rows([(1, 0), (3, -1)], stamp=9.0, found_ago=0.0, ground=0.5), 9.0, 0.0)
+        rows = mirror.columns()
+        self.assertEqual(rows[:, :2].tolist(), [[0, 0], [1, 0], [2, 0], [3, -1]])
+        self.assertEqual(rows[:, 2].tolist(), [0.0, 0.5, 0.0, 0.5])
+        # Found 1 s before the first answer, which came 4 s of the robot's clock ago.
+        self.assertEqual(rows[:, 8].tolist(), [5.0, 0.0, 5.0, 0.0])
+        self.assertEqual(rows[:, native_backend.SLICE_AGE_FIELD].tolist(), [5.0, 0.0, 5.0, 0.0])
+        np.testing.assert_allclose(rows[:, 6]-rows[0, 6], [0.0, 4.0, 0.0, 4.0], atol=1e-3)
+        self.assertEqual(mirror.elevation().tolist(), [[0, 0, 0, 0], [1, 0, 0.5, 0], [2, 0, 0, 0], [3, -1, 0.5, 0]])
+
+    def test_the_robots_last_look_is_placed_on_this_programs_clock(self):
+        mirror = MapMirror(dict(elevation_cell_m=0.25))
+        mirror.merge(self.rows([(0, 0)], stamp=7000.0), 7000.0, 2.0)
+        now = column_time(time.time())
+        self.assertAlmostEqual(float(mirror.columns()[0, 6]), now-2.0, delta=0.2)
+
+    def test_never_found_stays_never_and_the_ground_is_read_around_a_point(self):
+        mirror = MapMirror(dict(elevation_cell_m=0.25))
+        mirror.merge(self.rows([(0, 0), (40, 0)], stamp=1.0, ground=-0.3), 1.0, 0.0)
+        mirror.merge(self.rows([(1, 0)], stamp=6.0, ground=-0.3), 6.0, 0.0)
+        self.assertTrue(np.isinf(mirror.columns()[:, 8]).all())
+        heights = mirror.ground_at([[0.1, 0.1], [5.0, 5.0]], 1.0)
+        self.assertAlmostEqual(float(heights[0]), -0.3, places=5)
+        self.assertTrue(math.isnan(heights[1]))
+        self.assertEqual(mirror.snapshot()[1], [0, 0, 0, 0])
+
+
+class RemoteWorkerTests(unittest.TestCase):
+    """A robot here, its map built by another worker: the network is replaced by a call."""
+
+    def setUp(self):
+        self.source = RobotWorker(dict(ROBOT), None)
+        look(self.source, 0.0, 4.0, stamp=10.0)
+        with self.source.state_lock:
+            self.source.pose = [1.0, 2.0, 0.0, 0.5]
+            self.source.trail, self.source.trail_stamps = [[1.0, 2.0, 0.0]], [10.5]
+            self.source.map_bytes = np.array([[1, 2, 3, 2], [4, 5, 6, 1]], dtype=np.float32).tobytes()
+            self.source.map_version = 7
+            self.source.error = ''
+        self.asked = []
+        patch = mock.patch.object(shared_map, 'fetch', self.fetch)
+        patch.start()
+        self.addCleanup(patch.stop)
+        config = dict(ROBOT, id='near', source='remote', url='http://robot:8090', remote_id='far',
+                      poll_s=0.05, map_poll_s=0.05, aligned=True)
+        self.remote = RemoteWorker(config, None)
+        self.addCleanup(self.remote.stop)
+        self.addCleanup(self.source.stop)
+
+    def fetch(self, url):
+        self.asked.append(url)
+        path, _, query = url.partition('http://robot:8090')[2].partition('?')
+        if path == '/api/shared/far':
+            values = dict(item.split('=') for item in query.split('&'))
+            since = float(values['since']) if 'since' in values else None
+            epoch = int(values['epoch']) if 'epoch' in values else None
+            body, header_bytes = export(self.source, int(values['score']), since, epoch)
+            return {'X-Metadata-Bytes': str(header_bytes)}, body
+        data, version, epoch = self.source.binary('map')
+        return {'X-Version': str(version), 'X-Epoch': str(epoch)}, data
+
+    def wait(self, condition):
+        limit = time.monotonic()+5.0
+        while time.monotonic() < limit:
+            if condition():
+                return
+            time.sleep(0.02)
+        self.fail('the copy of the remote map did not get there')
+
+    def columns(self, worker):
+        with worker.cache_lock:
+            return by_cell(worker.cache.columns())
+
+    def test_it_holds_the_robots_map_pose_and_trail(self):
+        remote = self.remote
+        self.wait(lambda: remote.pose is not None and len(remote.map_bytes) > 0)
+        there, here = self.columns(self.source), self.columns(remote)
+        np.testing.assert_allclose(here[:, :2], there[:, :2])
+        np.testing.assert_allclose(here[:, 4], there[:, 4])
+        self.assertEqual(remote.pose, [1.0, 2.0, 0.0, 0.5])
+        self.assertEqual(remote.trail, [[1.0, 2.0, 0.0]])
+        self.assertEqual(remote.integrated, math.inf)
+        self.assertEqual(np.frombuffer(remote.map_bytes, dtype=np.float32).tolist(), [1, 2, 3, 2, 4, 5, 6, 1])
+        status = remote.status()
+        self.assertEqual((status['source'], status['error'], status['map_count']), ('remote', '', 2))
+        self.assertTrue(all('/api/explore' not in url for url in self.asked))
+        # What the robot maps next arrives too.
+        look(self.source, 3.0, 6.0, stamp=20.0)
+        self.wait(lambda: len(self.columns(remote)) == len(self.columns(self.source)))
+        self.assertTrue(any('since=' in url for url in self.asked))
+
+    def test_its_copy_starts_again_with_the_robots_map_and_after_a_reset_here(self):
+        remote = self.remote
+        self.wait(lambda: remote.pose is not None)
+        before = len(self.columns(remote))
+        # The robot's odometry restarted: an empty map there, then a smaller one.
+        with self.source.cache_lock:
+            self.source.cache.close()
+            self.source.cache = SpatialCache(self.source.config)
+        with self.source.state_lock:
+            self.source.epoch = self.source.cache_epoch = 1
+        look(self.source, 0.0, 2.0, stamp=30.0)
+        self.wait(lambda: remote.epoch == 1 and 0 < len(self.columns(remote)) < before)
+        remote.reset_map()
+        self.wait(lambda: remote.epoch == 2 and remote.cache_epoch == 2 and len(self.columns(remote)) > 0)
+
+    def test_an_unreachable_robot_is_said_so(self):
+        with mock.patch.object(shared_map, 'fetch', side_effect=OSError('pas de route')):
+            self.wait(lambda: 'injoignable' in self.remote.error)
+
+
+class BesideTests(unittest.TestCase):
+    def worker(self, robot, pose, floor_z, beside=None):
+        cache = SimpleNamespace(ground_at=lambda xy, radius: np.array([floor_z], dtype=np.float32))
+        worker = SimpleNamespace(config=dict(id=robot, name=robot.title(), beside=beside), cache=cache,
+                                 cache_lock=threading.Lock(), pose=pose, placed=[])
+        worker.place = lambda move, text: worker.placed.append((move, text))
+        return worker
+
+    def place(self, workers):
+        explorer = SimpleNamespace(placed=set(), memory=dict(seen=1))
+        robots = [dict(id=worker.config['id'], pose=worker.pose) for worker in workers]
+        return explorer, Explorer.place_beside(explorer, workers, robots)
+
+    def test_a_robot_is_put_where_the_tape_says_it_stands(self):
+        # The reference looks along +y at (10, 5); the other one stands 1.5 m to its left
+        # (towards -x), turned 90 degrees further, wherever its own odometry says it is.
+        anchor = self.worker('patrol', [10.0, 5.0, 0.0, math.pi/2], floor_z=-0.74)
+        other = self.worker('scout', [-3.0, 2.0, 0.1, 0.4], floor_z=-0.30,
+                            beside=dict(robot='patrol', offset=[0.0, 1.5, 90.0]))
+        explorer, placed = self.place([anchor, other])
+        self.assertTrue(placed)
+        self.assertEqual((explorer.placed, explorer.memory, anchor.placed), ({'scout'}, {}, []))
+        move, text = other.placed[0]
+        pose = carry(move, np.zeros((0, 3)), np.eye(3), np.zeros(3), other.pose)[3]
+        np.testing.assert_allclose(pose[:2], [8.5, 5.0], atol=1e-9)
+        self.assertAlmostEqual(math.remainder(pose[3]-math.pi, 2*math.pi), 0.0, places=9)
+        # Its floor (-0.30 in its frame) comes to the height of the reference's (-0.74).
+        self.assertAlmostEqual(float(move[2, 3]), -0.44, places=5)
+        self.assertIn('Patrol', text)
+        # Once only: the robots drive apart afterwards.
+        self.assertFalse(Explorer.place_beside(explorer, [anchor, other],
+                                               [dict(id='patrol', pose=anchor.pose), dict(id='scout', pose=other.pose)]))
+
+    def test_it_waits_for_both_poses_and_both_floors(self):
+        beside = dict(robot='patrol', offset=[0.0, 1.5, 0.0])
+        for anchor_pose, floor_z in ((None, -0.3), ([0.0, 0.0, 0.0, 0.0], math.nan)):
+            anchor = self.worker('patrol', anchor_pose, floor_z=-0.74)
+            other = self.worker('scout', [1.0, 1.0, 0.0, 0.0], floor_z=floor_z, beside=beside)
+            explorer, placed = self.place([anchor, other])
+            self.assertFalse(placed)
+            self.assertEqual((explorer.placed, other.placed), (set(), []))
+
+
+class PlacedFrameTests(unittest.TestCase):
+    def test_a_reset_of_the_map_returns_to_the_placed_frame(self):
+        worker = RobotWorker(dict(ROBOT), None)
+        try:
+            move = np.eye(4)
+            move[:3, 3] = [2.0, -1.0, 0.3]
+            worker.place(move, 'placed')
+            worker.reset_map()
+            np.testing.assert_allclose(worker.frame, move)
+        finally:
+            worker.stop()
+
+
+if __name__ == '__main__':
+    unittest.main()

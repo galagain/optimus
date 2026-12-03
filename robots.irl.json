@@ -1,0 +1,54 @@
+{
+  "host": "127.0.0.1",
+  "port": 8092,
+  "label": "IRL",
+  "title": "Les robots physiques, en direct (Zenoh) — ils ne bougent que sur ordre : Explorer, ou un clic sur la carte",
+  "robots": [
+    {
+      "id": "irl-scout",
+      "name": "Scout · Ouster",
+      "color": "#65e5c4",
+      "source": "zenoh",
+      "endpoint": [
+        "tcp/192.168.1.101:7447",
+        "tcp/192.168.1.102:7447"
+      ],
+      "key_prefix": "scout",
+      "topic": "ouster/points",
+      "tf_topic": "/tf",
+      "tf_static_topic": "/tf_static",
+      "odom_topic": "rko_lio/odom",
+      "reset_topic": "rko_lio/reset_count",
+      "frame": "odom",
+      "base_frame": "base_link",
+      "aligned": true,
+      "alignment": [
+        0,
+        0,
+        0
+      ],
+      "ground_angle_deg": 5,
+      "ground_passes": 5,
+      "ground_repetitions": 5,
+      "dynamic_ratio": 0.25,
+      "cache_radius_m": 30,
+      "voxel_m": 0.05,
+      "prediction_voxel_m": 0.2,
+      "history_seconds": 10,
+      "history_max_scans": 120,
+      "min_range_m": 0.7,
+      "cmd_vel_topic": "cmd_vel",
+      "explore": true
+    }
+  ],
+  "ground_workers": 3,
+  "exploration": {
+    "speed_mps": 0.3,
+    "turn_rps": 0.5,
+    "radius_m": 20,
+    "robot_radius_m": 0.45,
+    "safety_m": 0.1,
+    "margin_m": 0.5,
+    "blind_radius_m": 1.2
+  }
+}

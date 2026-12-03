@@ -9,6 +9,7 @@ programme ne sait pas d'où ils viennent.
 | `zenoh_source.py` | Robot distant, publié par un `zenoh-bridge-ros2dds` |
 | `ros_source.py` | Robot reçu par ROS 2 local (CycloneDDS), dans un conteneur : `start.sh`, ou le service `optimus` du Patrol |
 | `demo_source.py` | Robot simulé de la démo, et le monde qu'il partage avec les autres |
+| `../viewer/shared_map.py` | Robot dont la carte est construite par un autre Optimus (`remote`) |
 | `synthetic_lidar.py` | Le simulateur de LiDAR : scènes, lancer de rayons, étiquettes exactes |
 
 ## Le contrat d'une source
@@ -22,7 +23,8 @@ programme ne sait pas d'où ils viennent.
   et `latest_pose()`. Sans cela, le robot est en lecture seule.
 
 `"source"` dans la configuration du robot choisit laquelle : `ros` (défaut),
-`zenoh` ou `demo`. Une source injoignable laisse son robot dans la liste, avec la
+`zenoh` ou `demo`. Un robot `remote` n'a pas de source : sa carte arrive toute faite
+d'un autre Optimus (« Carte commune », plus bas). Une source injoignable laisse son robot dans la liste, avec la
 raison ; les autres continuent.
 
 ## Zenoh (`zenoh_source.py`)
@@ -51,12 +53,79 @@ directement, sans ROS ni Docker.
   `camera_info_topic` (`camera_info`). Option éteinte par défaut : voir
   [perception/README.md](../perception/README.md), « Caméra ».
 
+## Carte commune de plusieurs robots (`"source": "remote"`, `viewer/shared_map.py`)
+
+Chaque robot compte ses distances depuis l'endroit où son odométrie a démarré : deux
+robots ont deux repères, et rien ne dit où l'un est dans le repère de l'autre. Une carte
+commune demande donc trois choses.
+
+1. **Réunir les données.** Le nuage d'un robot ne quitte pas toujours son ordinateur
+   (34 Mbit/s pour le VLP-16 du Patrol, plus que son WiFi). L'Optimus du robot donne alors
+   sa carte : `GET /api/shared/<id>` rend ses colonnes d'élévation (celles que lit
+   l'explorateur), sa pose, sa trace, le sol absent ; avec `since`, seulement les colonnes
+   regardées depuis. Un second Optimus, sur une machine qui joint tous les robots, le
+   montre comme un des siens :
+
+   ```json
+   { "id": "patrol", "source": "remote", "url": "http://192.168.13.22:8090",
+     "remote_id": "patrol", "body": "hunter_2", "aligned": true, "elevation_cell_m": 0.125 }
+   ```
+
+   Il ne fait que des `GET` : rien n'est jamais envoyé au robot. `poll_s` (2 s) et
+   `map_poll_s` (10 s, 0 pour ne jamais demander le nuage de la carte, qui ne sert qu'à
+   la page) règlent le débit. Tous les robots d'une scène ont la même `elevation_cell_m`.
+2. **Dire où un robot est par rapport à l'autre, une fois.** On pose les robots côte à
+   côte sur le même sol, on mesure au mètre ruban, et on l'écrit dans la scène du robot
+   à placer : `"beside": {"robot": "patrol", "offset": [0.0, 1.5, 0.0]}` — son milieu est
+   0 m devant le milieu du Patrol, 1,5 m à sa gauche, même cap. Au lancement, dès que les
+   deux poses et le sol sous les deux sont connus, sa carte est posée dans le repère de
+   l'autre (hauteur comprise : même sol sous les deux). Les robots doivent être en place
+   **au lancement de cet Optimus** ; leur odométrie peut avoir démarré n'importe où.
+3. **Laisser les cartes s'ajuster.** Toutes les `recheck_s` (20 s), les cartes sont
+   comparées deux à deux ; un écart vu deux fois de suite déplace la carte du robot local
+   sur celle de référence. La comparaison rattrape 3 m et 12° autour du robot, au
+   centimètre et à la fraction de degré, s'il y a assez d'obstacles communs (120 cases, la
+   moitié qui concordent). La carte d'un robot `remote` n'est jamais déplacée ici : elle
+   est la référence, et le repère commun est celui de ce robot.
+
+Les colonnes fusionnées gardent, case par case, l'avis du robot qui a regardé en dernier.
+L'instant de chaque regard est compté depuis le lancement du programme (une date en
+secondes n'a que 128 s de résolution dans un float32) ; celui d'un robot `remote` est
+replacé sur l'horloge d'ici par son âge, sans que les deux ordinateurs aient la même date.
+
+`robots.fusion.json` : le Patrol par la carte de son Orin, le Scout par Zenoh (son nuage
+brut), en lecture seule — ni `cmd_vel_topic` ni `explore`.
+
+Mesuré en simulation (deux Optimus sur un PC, 3 déc. 2026) : un robot posé avec 0,3 m et
+4° d'erreur de ruban est recalé à 8 cm et 0,2° en 15 s, cartes concordantes à 86 % ;
+5 800 colonnes en vue font 34 Ko compressés toutes les 2 s.
+
+Sur le Patrol réel à l'arrêt, par son WiFi (3 déc. 2026) : 53 Ko pour la carte entière
+(6 256 colonnes), puis 37 Ko toutes les 2 s (4 400 colonnes en vue, 0,15 Mbit/s), 0,3 à
+0,5 s par requête. Les deux robots réels reçus ensemble sur un PC : 10 400 colonnes du
+Patrol, 6 500 du Scout à 2 nuages par seconde, une carte commune de 10 600 cases en 50 ms.
+Ils n'étaient pas côte à côte : le placement `beside` sur les vrais robots reste à essayer.
+
 **La simulation Isaac** (état de décembre 2026) : deux robots, `scout/…` et
 `husky/…`, un repère commun `world` dans le `tf_static` global, des nuages à
 environ 5 Hz. Elle tourne à 0,2 × le temps réel et **garde la dernière commande de
 vitesse reçue**. Sa configuration change parfois (adresse, noms de repères, topics
 routés) : en cas de robot muet, lister les topics du pont avant de chercher
 ailleurs — jamais avec un abonnement à `**`, qui tire aussi les images.
+
+**Robots physiques** (`robots.irl.json`). Le Scout publie sous `scout/…` : le nuage
+de l'Ouster (`scout/ouster/points`, repère `os_lidar`), deux odométries du même
+lien `odom → base_link` — celle des roues (`scout/tf`, `scout/odom`) et celle du
+LiDAR-inertiel rko_lio (`tf` global, `scout/rko_lio/odom`) — et un `tf_static`
+global. La configuration ne lit que la seconde (`"tf_topic": "/tf"`,
+`"odom_topic": "rko_lio/odom"`) : mélanger les deux ferait trembler la carte.
+`"min_range_m": 0.7` (valable pour toute source) écarte les retours à moins de
+70 cm du capteur : l'Ouster voit le châssis et le mât du robot (près de 3 000
+points par scan, tous à moins de 0,6 m), qui encerclaient le robot d'obstacles
+sur la carte d'exploration. `reset_topic` (`rko_lio/reset_count`) efface la carte quand l'odométrie repart de
+zéro, comme en ROS. `endpoint` peut être une liste de routeurs à essayer : ceux du réseau sont reliés
+entre eux, et leurs adresses changent. Les commandes partent sur `scout/cmd_vel` (le robot écoute aussi
+`scout/cmd_vel_stamped`) ; sans `cmd_vel_topic`, rien n'est publié vers le robot.
 
 ## ROS 2 (`ros_source.py`)
 

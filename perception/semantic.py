@@ -2,7 +2,7 @@
 
 SegFormer-B0 trained on ADE20K, quantised to 8 bits, run by onnxruntime on the
 processor (perception/semantic_model.py says where the weights are). Its 150 classes
-are grouped into the ten of CLASSES.
+are grouped into those of CLASSES: the outdoor set, or the indoor one (use_classes).
 
 Needs OpenCV and onnxruntime, not Pillow (the Patrol's robot image has OpenCV and no
 Pillow): the image is shrunk by OpenCV, and the indexed PNG of the mask is written here
@@ -21,8 +21,9 @@ from perception.camera import ColourMap, pixels
 from perception.semantic_model import MODEL
 
 # Output IDs, shared by the indexed PNG, the point cloud and the viewer legend.
-# Each group lists the corresponding ADE20K training labels.
-CLASSES = (
+# Each group lists the corresponding ADE20K training labels. Two groupings of the same
+# 150 labels, chosen by the scene (`semantic_classes`): the network is the same.
+OUTDOOR_CLASSES = (
     ('Autre', '#757984', ()),
     ('Sol', '#bf885e', (3, 13, 46, 94)),
     ('Herbe', '#a8cf59', (9, 29)),
@@ -34,11 +35,54 @@ CLASSES = (
     ('Construction', '#c46e69', (0, 1, 25, 32, 48, 53, 59, 61)),
     ('Ciel', '#8ccfe9', (2,)),
 )
-LABELS = np.zeros(150, dtype=np.uint8)
-for i, (_, _, ade_ids) in enumerate(CLASSES):
-    LABELS[list(ade_ids)] = i
-LEGEND = [dict(name=name, color=color) for name, color, _ in CLASSES]
-PALETTE = b''.join(bytes.fromhex(color[1:]) for _, color, _ in CLASSES)
+# Inside a building: what a robot meets there. Outdoors, people fall into « Autre » and a
+# glass balustrade, a door and a staircase into « Construction ».
+INDOOR_CLASSES = (
+    ('Autre', '#757984', ()),
+    # floor, rug; and the grounds of outdoors, for a door left open
+    ('Sol', '#bf885e', (3, 28, 6, 9, 11, 13, 29, 46, 52, 54, 91, 94)),
+    # wall, building, house, column, skyscraper, hovel, tower
+    ('Mur', '#c9c2d6', (0, 1, 25, 42, 48, 79, 84)),
+    # ceiling, light, chandelier, sconce, sky, awning, canopy
+    ('Plafond', '#8ccfe9', (5, 82, 85, 134, 2, 86, 106)),
+    ('Porte', '#b4643c', (14, 58)),
+    # windowpane, glass, mirror, blind
+    ('Vitre', '#398bd0', (8, 147, 27, 63)),
+    # railing, bannister, fence
+    ('Garde-corps', '#e6c828', (38, 95, 32)),
+    # stairs, stairway, step, escalator
+    ('Escalier', '#c83cc8', (53, 59, 121, 96)),
+    ('Personne', '#e63c3c', (12,)),
+    # tables, seats, cabinets, shelves, counters, beds, kitchen and bathroom fittings
+    ('Mobilier', '#26875a', (7, 10, 15, 19, 23, 24, 30, 31, 33, 35, 44, 45, 47, 50, 55, 56, 62,
+                             64, 65, 69, 70, 71, 73, 75, 77, 88, 97, 99, 110)),
+    # signboard, poster, screens, painting, bulletin board, trade name, clock, flag
+    ('Écran et panneau', '#e6b753', (22, 43, 74, 89, 100, 123, 130, 141, 143, 144, 148, 149)),
+    # what stands or lies around: box, bag, bin, plant, pot, lamp, pole, curtain...
+    ('Objet', '#b5a2c6', (17, 18, 36, 39, 41, 57, 66, 67, 81, 87, 92, 93, 98, 108, 111, 112,
+                          115, 119, 120, 125, 131, 132, 135, 137, 138, 139, 142, 146)),
+    ('Véhicule', '#c46e69', (20, 76, 80, 83, 90, 102, 103, 116, 127)),
+)
+CLASS_SETS = dict(outdoor=OUTDOOR_CLASSES, indoor=INDOOR_CLASSES)
+ADE_LABELS = 150
+
+
+def use_classes(name):
+    """Group the network's labels as the set `name` does ('outdoor' or 'indoor'): from now
+    on the masks, the legend and the cloud use its classes. Called when a scene opens,
+    before its cameras make their views."""
+    global CLASSES, LABELS, LEGEND, PALETTE
+    if name not in CLASS_SETS:
+        raise ValueError(f"semantic_classes: '{name}' is neither 'outdoor' nor 'indoor'")
+    CLASSES = CLASS_SETS[name]
+    LABELS = np.zeros(ADE_LABELS, dtype=np.uint8)
+    for i, (_, _, ade_ids) in enumerate(CLASSES):
+        LABELS[list(ade_ids)] = i
+    LEGEND = [dict(name=name, color=color) for name, color, _ in CLASSES]
+    PALETTE = b''.join(bytes.fromhex(color[1:]) for _, color, _ in CLASSES)
+
+
+use_classes('outdoor')
 
 INPUT_SIZE = 512                 # the network takes a 512×512 image
 INFERENCE_THREADS = 2            # cores given to one inference: the map keeps the others

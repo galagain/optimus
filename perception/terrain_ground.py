@@ -35,7 +35,6 @@ man-made floor (the Patrol in a hall; off by default, the outdoor scenes follow 
    column holds a body. On a floor the "foot of an object" of step 5 is the floor itself.
 """
 import math
-import warnings
 import numpy as np
 
 FIRST_RANGE = 0.6
@@ -90,6 +89,50 @@ def candidate_grid(cells, values, sectors):
     grid = np.full((sectors, BINS), np.nan)
     grid.flat[cells] = values
     return grid
+
+
+def nan_median(stack, valid):
+    """np.nanmedian(stack, axis=0), `valid` being the count of non-NaN values along that
+    axis: NaN sorts last, so the median of the k valid values sits at (k-1)//2 and k//2.
+    np.nanmedian goes through masked arrays and one warning per empty cell: half the time
+    of the ground of a scan (3 Dec 2026)."""
+    ordered = np.sort(stack, axis=0)
+    lower = np.take_along_axis(ordered, np.maximum(valid-1, 0)[None]//2, axis=0)[0]
+    upper = np.take_along_axis(ordered, (valid//2)[None], axis=0)[0]
+    upper = np.where(valid > 0, upper, np.nan)
+    return np.where(valid > 0, (lower+upper)/2, np.nan)
+
+
+def sector_profiles(sector, ring, radius, accepted, low_r, low_z, seed):
+    """For every point, the height of its sector's terrain profile at its range (the
+    accepted cells of the sector, from the ground under the robot at range 0: what
+    np.interp gives sector by sector), and the range of the last accepted cell of its
+    sector (NaN without any: then no point of the sector is ground). The cells of a
+    sector are in range order, one per ring bin, so the nodes around a point are the
+    accepted cells before and after its own bin, or its own on the side of the point.
+    One pass for all the points instead of a loop over the 180 sectors (3 Dec 2026)."""
+    sectors, bins = accepted.shape
+    index = np.arange(bins)
+    before = np.maximum.accumulate(np.where(accepted, index, -1), axis=1)            # at or before
+    after = np.minimum.accumulate(np.where(accepted, index, bins)[:, ::-1], axis=1)[:, ::-1]
+    before_own = np.where(ring > 0, before[sector, np.maximum(ring-1, 0)], -1)    # strictly before
+    after_own = np.where(ring < bins-1, after[sector, np.minimum(ring+1, bins-1)], bins)
+    own = accepted[sector, ring]
+    past = own & (radius >= np.nan_to_num(low_r[sector, ring]))
+    left = np.where(own, np.where(past, ring, before_own), before[sector, ring])
+    right = np.where(own, np.where(past, after_own, ring), after[sector, ring])
+    has_left = left >= 0
+    left_r = np.where(has_left, low_r[sector, np.maximum(left, 0)], 0.0)
+    left_z = np.where(has_left, low_z[sector, np.maximum(left, 0)], seed)
+    has_right = right < bins
+    right_r = low_r[sector, np.minimum(right, bins-1)]
+    right_z = low_z[sector, np.minimum(right, bins-1)]
+    span = np.where(has_right, right_r-left_r, 1.0)
+    share = np.where(has_right, (radius-left_r)/span, 0.0)
+    profile = np.where(has_right, left_z+share*(np.nan_to_num(right_z)-left_z), left_z)
+    last = before[:, bins-1]
+    last_r = np.where(last >= 0, low_r[np.arange(sectors), np.maximum(last, 0)], np.nan)
+    return profile, last_r[sector]
 
 
 def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_deg=2.0,
@@ -162,30 +205,18 @@ def terrain_ground(points, origin, max_slope_deg=30.0, tolerance=0.15, sector_de
     ground_z = np.where(accepted, low_z, np.nan)
     stack = np.stack([np.roll(ground_z, shift, axis=0) for shift in (-3, -2, -1, 1, 2, 3)])
     neighbours = (~np.isnan(stack)).sum(axis=0)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)  # cells without any neighbour
-        median = np.nanmedian(stack, axis=0)
+    median = nan_median(stack, neighbours)
     arc = np.nan_to_num(low_r)*math.radians(sector_deg)*2
     accepted &= ~((neighbours >= 3) & (np.abs(ground_z-median) > 0.2+slope*arc))
 
     # Classify every point against its sector's terrain profile.
-    by_sector = np.argsort(sector, kind='stable')
-    bounds = np.searchsorted(sector[by_sector], np.arange(sectors+1))
     reach = tolerance+0.004*radius
-    over = np.full(count, np.inf)
-    for index in range(sectors):
-        members = by_sector[bounds[index]:bounds[index+1]]
-        nodes = np.flatnonzero(accepted[index])
-        if not len(members) or not len(nodes):
-            continue
-        node_r = np.concatenate(([0.0], low_r[index, nodes]))
-        node_z = np.concatenate(([seed], low_z[index, nodes]))
-        r = radius[members]
-        above = height[members]-np.interp(r, node_r, node_z)
-        # No terrain is assumed far beyond the last ground actually seen.
-        inside = (above >= -0.5) & (r <= node_r[-1]+3.0)
-        mask[members] = inside & (above <= reach[members])
-        over[members] = np.where(inside, above, np.inf)
+    profile, last_r = sector_profiles(sector, ring, radius, accepted, low_r, low_z, seed)
+    above = height-profile
+    # No terrain is assumed far beyond the last ground actually seen.
+    inside = (above >= -0.5) & (radius <= last_r+3.0)
+    mask[:] = inside & (above <= reach)
+    over = np.where(inside, above, np.inf)
     # The foot of an object is not ground: points at ground level are dropped
     # when their 20 cm column also holds returns just above (wall, trunk, legs).
     column = (np.floor(points[:, 0]/COLUMN).astype(np.int64) << 32) ^ (

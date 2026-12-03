@@ -107,6 +107,146 @@ class MapTests(unittest.TestCase):
         self.assertNotEqual(chosen[0][0], chosen[1][0])
 
 
+def seen(size=10.0, height=lambda x, y: 0*x, standing=(), hidden=()):
+    """Rows of SpatialCache.local_columns: what a robot's last scans saw around it.
+    standing: masks of the columns where they found something; hidden: masks of the
+    columns they saw nothing of."""
+    span = np.arange(-size, size, CELL)
+    x, y = [a.ravel() for a in np.meshgrid(span+CELL/2, span+CELL/2)]
+    rows = np.zeros((len(x), 6))
+    rows[:, 0], rows[:, 1] = np.floor(x/CELL), np.floor(y/CELL)
+    rows[:, 2], rows[:, 3] = height(x, y), 10
+    keep = np.ones(len(x), dtype=bool)
+    for mask in standing:
+        rows[mask(x, y), 2:] = np.nan, 0, 8, 10
+    for mask in hidden:
+        keep &= ~mask(x, y)
+    return rows[keep].astype(np.float32)
+
+
+class SharedOpinionTests(unittest.TestCase):
+    """Which robot is believed where several know a column (build_map)."""
+    config = dict(explore.DEFAULTS)
+
+    def rows(self, stays, now, stamp, ago=0.0):
+        """A square of ground with one column at (4.1, 0.1): evidence that something
+        stays there, evidence that something stands there now, time of the last look,
+        seconds since the robot last found something there."""
+        ground = columns()
+        rows = np.column_stack((ground, np.zeros(len(ground)), np.zeros(len(ground)), np.full(len(ground), np.inf)))
+        here = (rows[:, 0] == math.floor(4.1/CELL)) & (rows[:, 1] == 0)
+        rows[:, 6] = stamp
+        rows[here, 4], rows[here, 7], rows[here, 8] = stays, now, ago
+        return rows.astype(np.float32)
+
+    def at(self, *robots):
+        grid = explore.build_map(list(robots), CELL, [robot(0, 0)], self.config)
+        return grid.cls[grid.index(4.1, 0.1)]
+
+    def test_what_a_robot_sees_standing_is_on_the_map_while_it_sees_it(self):
+        self.assertEqual(self.at(self.rows(stays=0, now=8, stamp=10.0, ago=0.2)), OBSTACLE)
+        # Out of sight for longer than `standing_s`, and it never stayed: it has gone.
+        self.assertNotEqual(self.at(self.rows(stays=0, now=8, stamp=10.0, ago=5.0)), OBSTACLE)
+        # What stayed is kept, seen or not.
+        self.assertEqual(self.at(self.rows(stays=8, now=8, stamp=10.0, ago=500.0)), OBSTACLE)
+
+    def test_memory_of_a_glimpse_does_not_erase_what_another_robot_established(self):
+        established = self.rows(stays=8, now=8, stamp=10.0, ago=60.0)
+        glimpse = self.rows(stays=0, now=6, stamp=20.0, ago=8.0)      # later, but no opinion any more
+        self.assertEqual(self.at(established, glimpse), OBSTACLE)
+        self.assertEqual(self.at(glimpse, established), OBSTACLE)
+
+    def test_robot_that_sees_the_place_clear_later_is_believed(self):
+        established = self.rows(stays=8, now=8, stamp=10.0, ago=60.0)
+        clear = self.rows(stays=0, now=0, stamp=20.0, ago=np.inf)
+        self.assertNotEqual(self.at(established, clear), OBSTACLE)
+        self.assertEqual(self.at(self.rows(stays=8, now=8, stamp=30.0), clear), OBSTACLE)
+
+
+class LocalViewTests(unittest.TestCase):
+    """A robot's own view: its last scans over the shared map, around it."""
+    config = dict(explore.DEFAULTS, local_radius_m=6.0)
+
+    def view(self, shared, local, pose=(0.0, 0.0)):
+        grid = explore.build_map([shared], CELL, [robot(*pose)], self.config)
+        view = explore.local_view(grid, local, (*pose, 0.0, 0.0), self.config)
+        return grid, view, lambda g, x, y: g.cls[g.index(x, y)]
+
+    def test_trace_left_on_the_shared_map_does_not_stop_the_robot(self):
+        # The shared map still holds a row of obstacles and a bump across the robot's way;
+        # its last scans see flat, empty ground there.
+        trace = lambda x, y: (np.abs(x-3) < .2) & (np.abs(y) < 8)
+        bump = lambda x, y: 1.5*np.clip(1-np.abs(x+3), 0, 1)
+        shared = columns(walls=[trace], height=bump)
+        grid, view, at = self.view(shared, seen())
+        self.assertEqual(at(grid, 3, 0), OBSTACLE)
+        self.assertEqual(at(grid, -3.4, 0), STEEP)
+        self.assertEqual(at(view, 3, 0), FREE)
+        self.assertEqual(at(view, -3.4, 0), FREE)
+        self.assertGreater(view.cost[view.index(3, 0)], 0)
+        # Beyond the robot's own radius the shared map stands: 8 m away along the trace.
+        self.assertEqual(at(view, 3, 7.5), OBSTACLE)
+        # The shared map itself is untouched.
+        self.assertEqual(at(grid, 3, 0), OBSTACLE)
+
+    def test_what_stands_there_now_stops_the_robot_at_once(self):
+        someone = lambda x, y: (np.abs(x-2) < .3) & (np.abs(y) < .3)
+        grid, view, at = self.view(columns(), seen(standing=[someone]))
+        self.assertEqual(at(grid, 2, 0), FREE)             # the shared map knows nothing of it
+        self.assertEqual(at(view, 2, 0), OBSTACLE)
+        self.assertEqual(view.cost[view.index(2, 0)], 0)
+        self.assertEqual(at(view, 2.6, 0), MARGIN)         # and the robot keeps its distance
+        self.assertEqual(at(view, 2, 3), FREE)
+
+    def test_wall_whose_foot_is_seen_more_often_than_its_face_stays_a_wall(self):
+        # The shared map has a wall; of the robot's last scans, all saw the ground at its
+        # foot and a single one touched its face: not enough to call it an obstacle by
+        # themselves, and no proof that it has gone.
+        wall = lambda x, y: (np.abs(x-3) < .2) & (np.abs(y) < 3)
+        local = seen()
+        face = wall((local[:, 0]+.5)*CELL, (local[:, 1]+.5)*CELL)
+        local[face, 4:] = 1, 1
+        grid, view, at = self.view(columns(walls=[wall]), local)
+        self.assertEqual(at(view, 3, 0), OBSTACLE)
+        # A single look at bare ground does not erase it either.
+        local[face, 3:] = 1, 0, 0
+        grid, view, at = self.view(columns(walls=[wall]), local)
+        self.assertEqual(at(view, 3, 0), OBSTACLE)
+
+    def test_one_odd_scan_is_not_an_obstacle(self):
+        local = seen()
+        here = (local[:, 0] == math.floor(2/CELL)) & (local[:, 1] == 0)
+        local[here, 4:] = 3, 1                              # a single scan found something
+        _, view, at = self.view(columns(), local)
+        self.assertEqual(at(view, 2.1, 0.1), FREE)
+
+    def test_what_the_last_scans_do_not_see_is_what_the_shared_map_remembers(self):
+        # A low wall the robot saw from afar, now too close and too low for its LiDAR.
+        wall = lambda x, y: (np.abs(x-2) < .2) & (np.abs(y) < 2)
+        grid, view, at = self.view(columns(walls=[wall]), seen(hidden=[lambda x, y: np.hypot(x, y) < 2.6]))
+        self.assertEqual(at(view, 2, 0), OBSTACLE)
+        self.assertEqual(at(view, 0, 0), FREE)
+
+    def test_slope_seen_now_is_steep_whatever_the_shared_map_says(self):
+        ramp = lambda x, y: np.clip(x-2, 0, 2)*0.8          # 39° from x = 2 to x = 4
+        _, view, at = self.view(columns(), seen(height=ramp))
+        self.assertEqual(at(view, 3, 0), STEEP)
+        self.assertEqual(at(view, 0, 0), FREE)
+
+    def test_without_scans_or_radius_the_view_is_the_shared_map(self):
+        wall = lambda x, y: (np.abs(x-3) < .2) & (np.abs(y) < 3)
+        grid, view, _ = self.view(columns(walls=[wall]), None)
+        np.testing.assert_array_equal(view.cls, grid.cls)
+        off = explore.local_view(grid, seen(), (0.0, 0.0, 0.0, 0.0), dict(self.config, local_radius_m=0))
+        np.testing.assert_array_equal(off.cls, grid.cls)
+
+    def test_frontier_stays_where_the_shared_map_put_it(self):
+        grid, view, _ = self.view(columns(size=5.0), seen(size=5.0))
+        inside = np.hypot(*np.meshgrid(np.arange(grid.shape[1])+grid.x0+.5, np.arange(grid.shape[0])+grid.y0+.5))*CELL < 6
+        np.testing.assert_array_equal((view.cls == FRONTIER) & inside, (grid.cls == FRONTIER) & inside)
+        self.assertTrue((grid.cls == FRONTIER).any())
+
+
 class Stand:
     """Stands in for a robot's worker and its source: a pose and a clock."""
 
@@ -221,23 +361,118 @@ class ObstacleTests(unittest.TestCase):
         ground = np.r_[np.ones(len(self.floor), dtype=bool), np.zeros(len(extra), dtype=bool)]
         self.cache.update(points, points-self.origin, ground, np.eye(3), self.origin, stamp)
 
-    def score(self, x, y):
-        rows = self.cache.columns()
+    def column(self, rows, x, y, value):
         hit = (rows[:, 0] == math.floor(x/CELL)) & (rows[:, 1] == math.floor(y/CELL))
-        return float(rows[hit, 4].max()) if hit.any() else 0.0
+        return float(rows[hit, value].max()) if hit.any() else 0.0
+
+    def score(self, x, y):
+        """Evidence that something stays there: the map the robots share."""
+        return self.column(self.cache.columns(), x, y, 4)
+
+    def live(self, x, y):
+        """Evidence that something stands there now."""
+        return self.column(self.cache.columns(), x, y, 7)
+
+    def local(self, x, y, scans=15):
+        """Evidence in the last `scans` scans alone: the robot's own view."""
+        return self.column(self.cache.local_columns(scans), x, y, 4)
 
     def body(self, x, y):
         return np.array([[x+dx, y, z] for dx in (-.05, .05) for z in np.arange(.3, 1.2, .1)])
 
-    def test_post_stays_and_passer_by_fades_even_inside_the_blind_disc(self):
-        for index in range(4):
-            self.feed(np.vstack((self.body(5.1, 0.1), self.body(1.1, 0.1))), index*.1)
+    def test_post_stays_and_bystander_fades_even_inside_the_blind_disc(self):
+        for index in range(15):                               # 3 s: both are there to stay
+            self.feed(np.vstack((self.body(5.1, 0.1), self.body(1.1, 0.1))), index*.2)
         self.assertGreaterEqual(self.score(5.1, 0.1), 3)
         self.assertGreaterEqual(self.score(1.1, 0.1), 3)     # someone standing 1 m away
-        for index in range(4, 12):
-            self.feed(self.body(5.1, 0.1), index*.1)          # they left; the post is still there
+        for index in range(15, 23):
+            self.feed(self.body(5.1, 0.1), index*.2)          # they left; the post is still there
         self.assertGreaterEqual(self.score(5.1, 0.1), 3)
         self.assertEqual(self.score(1.1, 0.1), 0)
+        self.assertEqual(self.live(1.1, 0.1), 0)
+
+    def test_passer_by_is_seen_at_once_but_never_written_on_the_shared_map(self):
+        for index in range(12):
+            self.feed([], index*.2)
+        for index in range(12, 15):                           # 0.6 s in this column, then gone
+            self.feed(self.body(5.1, 0.1), index*.2)
+            self.assertEqual(self.score(5.1, 0.1), 0)
+        self.assertGreaterEqual(self.live(5.1, 0.1), 3)       # the robot itself does see it
+        self.assertGreaterEqual(self.local(5.1, 0.1), 3)
+        for index in range(15, 35):
+            self.feed([], index*.2)
+            self.assertEqual(self.score(5.1, 0.1), 0)
+        self.assertEqual(self.local(5.1, 0.1), 0)
+
+    def test_durations_hold_on_a_clock_that_counts_from_1970(self):
+        # A real sensor dates its scans in seconds since 1970: 1.8e9, where a 32-bit
+        # float only tells two minutes apart.
+        start = 1.8e9
+        for index in range(12):
+            self.feed(self.body(5.1, 0.1), start+index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)      # 2.2 s: it stays
+        for index in range(12, 15):
+            self.feed(np.vstack((self.body(5.1, 0.1), self.body(-4.1, 0.1))), start+index*.2)
+        for index in range(15, 20):
+            self.feed(self.body(5.1, 0.1), start+index*.2)
+        self.assertEqual(self.score(-4.1, 0.1), 0)            # 0.6 s: it passed
+
+    def test_wall_seen_one_scan_out_of_four_does_not_wear_away(self):
+        for index in range(15):
+            self.feed(self.body(5.1, 0.1), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        # From afar the rays fall beside it most of the time, and the ground rings in its
+        # column keep coming back.
+        for index in range(15, 75):
+            self.feed(self.body(5.1, 0.1) if index % 4 == 0 else [], index*.4)
+            self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+
+    def backdrop(self):
+        """A wall 8 m away, behind the post as the sensor sees it."""
+        return np.array([[8.0, y, z] for y in np.arange(-.3, .5, .02) for z in np.arange(.3, 1.2, .05)])
+
+    def hide_the_ground_around_the_post(self):
+        self.floor = self.floor[np.hypot(self.floor[:, 0]-5.1, self.floor[:, 1]-0.1) > 0.6]
+
+    def test_what_has_left_is_cleared_once_scan_after_scan_sees_through_its_place(self):
+        for index in range(15):
+            self.feed(np.vstack((self.body(5.1, 0.1), self.backdrop())), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        self.hide_the_ground_around_the_post()                # no ground return says it has left
+        for index in range(15, 27):
+            self.feed(self.backdrop(), index*.2)
+        self.assertEqual(self.score(5.1, 0.1), 0)
+        self.assertEqual(self.live(5.1, 0.1), 0)
+
+    def test_wall_seen_end_on_is_not_worn_away_by_the_ray_that_skims_it(self):
+        # As a robot parked in line with a facade saw it (3 Dec 2026): no ray falls in
+        # this column of the wall any more; the rays beside it hit the wall in front of
+        # it, and one scan in five they are missing, while the one that skims the wall
+        # lands far behind.
+        for index in range(15):
+            self.feed(np.vstack((self.body(5.1, 0.1), self.backdrop())), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        self.hide_the_ground_around_the_post()
+        in_front = self.body(4.3, 0.1)
+        for index in range(15, 115):
+            self.feed(self.backdrop() if index % 5 == 0 else np.vstack((in_front, self.backdrop())), index*.2)
+            self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+
+    def test_local_view_forgets_what_its_last_scans_did_not_see(self):
+        for index in range(15):
+            self.feed(self.body(5.1, 0.1), index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)
+        self.assertGreaterEqual(self.local(5.1, 0.1), 3)
+        # The robot no longer gets anything from that column, neither ground nor body
+        # (something hides it), and no ray crosses it.
+        floor = self.floor
+        self.floor = floor[np.hypot(floor[:, 0]-5.1, floor[:, 1]-0.1) > 0.6]
+        for index in range(15, 35):
+            self.feed([], index*.2)
+        self.assertGreaterEqual(self.score(5.1, 0.1), 3)      # the shared map remembers
+        self.assertEqual(self.local(5.1, 0.1, 15), 0)         # the last 15 scans say nothing of it
+        rows = self.cache.local_columns(15)
+        self.assertFalse(((rows[:, 0] == math.floor(5.1/CELL)) & (rows[:, 1] == math.floor(0.1/CELL))).any())
 
     def test_overhang_is_not_an_obstacle(self):
         canopy = np.array([[4.1+dx, 0.1, z] for dx in (-.05, .05) for z in np.arange(2.0, 3.0, .1)])

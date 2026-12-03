@@ -157,6 +157,56 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(bytes(decoded[0, 0, ::-1]), ground)               # OpenCV reads BGR
 
 
+class ClassSetTests(unittest.TestCase):
+    """The two groupings of the network's 150 labels (ADE20K training ids)."""
+    FLOOR, WALL, PERSON, WINDOW, RAILING, STAIRS, STAIRWAY, STEP = 3, 0, 12, 8, 38, 53, 59, 121
+
+    def setUp(self):
+        self.addCleanup(semantic.use_classes, 'outdoor')
+
+    def name_of(self, ade_id):
+        return semantic.LEGEND[semantic.LABELS[ade_id]]['name']
+
+    def test_indoors_people_glass_railings_and_stairs_have_their_own_class(self):
+        semantic.use_classes('indoor')
+        self.assertEqual(self.name_of(self.PERSON), 'Personne')
+        self.assertEqual(self.name_of(self.WINDOW), 'Vitre')
+        self.assertEqual(self.name_of(self.RAILING), 'Garde-corps')
+        self.assertEqual(self.name_of(self.WALL), 'Mur')
+        for stairs in (self.STAIRS, self.STAIRWAY, self.STEP):
+            self.assertEqual(self.name_of(stairs), 'Escalier')
+
+    def test_outdoors_they_are_what_they_were(self):
+        semantic.use_classes('outdoor')
+        self.assertEqual(self.name_of(self.PERSON), 'Autre')
+        self.assertEqual(self.name_of(self.STAIRS), 'Construction')
+        self.assertEqual(len(semantic.CLASSES), 10)
+
+    def test_the_ground_keeps_its_place_and_its_colour_in_both(self):
+        for name in ('outdoor', 'indoor'):
+            semantic.use_classes(name)
+            self.assertEqual(semantic.LABELS[self.FLOOR], 1)
+            self.assertEqual(semantic.LEGEND[1], dict(name='Sol', color='#bf885e'))
+
+    def test_a_label_belongs_to_one_class_only(self):
+        for name, classes in semantic.CLASS_SETS.items():
+            named = [ade_id for _, _, ade_ids in classes for ade_id in ade_ids]
+            self.assertEqual(len(named), len(set(named)), name)
+            self.assertLess(max(named), semantic.ADE_LABELS, name)
+
+    def test_the_mask_and_the_legend_follow_the_set(self):
+        semantic.use_classes('indoor')
+        self.assertEqual(len(semantic.LEGEND), len(semantic.INDOOR_CLASSES))
+        self.assertEqual(len(semantic.PALETTE), 3*len(semantic.INDOOR_CLASSES))
+        mask = semantic.LABELS[np.array([[self.STAIRS, self.PERSON]])]
+        png = base64.b64decode(semantic.encode_mask(mask))
+        self.assertEqual(png[:8], semantic.PNG_SIGNATURE)
+
+    def test_an_unknown_set_is_refused(self):
+        with self.assertRaises(ValueError):
+            semantic.use_classes('cave')
+
+
 class RemoteCloudTests(unittest.TestCase):
     """The semantic cloud as a viewer on the network gets it (viewer/light.py)."""
 

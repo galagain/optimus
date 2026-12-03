@@ -55,7 +55,10 @@ def describe(move):
 def cells_of(columns):
     """Obstacle cells and known cells (integer x, y) of an elevation column table."""
     index = columns[:, :2].astype(np.int32)
-    obstacle = columns[:, 4] >= OBSTACLE_SCORE
+    # What stands there, whether the map has decided that it stays (column 4) or not yet
+    # (column 7): a scan is compared with everything the robot has seen around it.
+    score = columns[:, 4] if columns.shape[1] < 8 else np.maximum(columns[:, 4], columns[:, 7])
+    obstacle = score >= OBSTACLE_SCORE
     known = obstacle | (columns[:, 3] >= KNOWN_WEIGHT)
     return index[obstacle], index[known]
 
@@ -156,6 +159,23 @@ def register(obstacles, known, query, centre, cell=0.25, reach_m=40.0, max_shift
                 identity=identity, known=informed_share, count=int(count))
 
 
+# The check registers each scan on a raster of 80 m with this cell, whatever the cell of
+# the map: its tolerances are counted in cells (one cell to land on an obstacle, 1 m of
+# known ground) and were tuned at 0.25 m. On the map of 0.125 m of the Patrol it took 4
+# times longer (0.2 s on a laptop, every 20 scans), and the map, the planner with it,
+# waited all that time (3 Dec 2026).
+CHECK_CELL_M = 0.25
+
+
+def regrid(cells, cell, target=CHECK_CELL_M):
+    """Integer cells (x, y) of size `cell` as cells of size `target`, each one once."""
+    if abs(cell-target) < 1e-9:
+        return cells
+    centres = (cells+0.5)*cell
+    coarse = np.floor(centres/target).astype(np.int32)
+    return np.unique(coarse, axis=0)
+
+
 def body_points(points, ground, sensor_z):
     """Returns of a scan at the height of obstacles: not ground, not canopy."""
     keep = ~np.asarray(ground, dtype=bool) & (points[:, 2] > sensor_z-1.3) & (points[:, 2] < sensor_z+0.6)
@@ -180,7 +200,9 @@ class Monitor:
         self.pending = None        # (offset found, scans in a row that found it), awaiting confirmation
 
     def snapshot(self, cache):
-        self.reference = cells_of(cache.columns())
+        obstacles, known = cells_of(cache.columns())
+        cell = cache.elevation_cell
+        self.reference = regrid(obstacles, cell), regrid(known, cell)
         self.since = 0
 
     def review(self, cache, points, ground, pose, stamp):
@@ -204,8 +226,8 @@ class Monitor:
             self.last = (stamp, pose[0], pose[1])
             return 'accept', None, ''
 
-        cell = cache.elevation_cell
-        found = register(*self.reference, body_points(points, ground, pose[2]+0.5), pose[:2], cell)
+        query = body_points(points, ground, pose[2]+0.5)
+        found = register(*self.reference, query, pose[:2], CHECK_CELL_M)
         judged = found is not None and found['count'] >= 120 and found['known'] >= 0.4
         locked = judged and found['match'] >= 0.6
         small = locked and math.hypot(found['dx'], found['dy']) < 0.2 and abs(found['yaw']) < math.radians(1.0)

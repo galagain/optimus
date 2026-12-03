@@ -13,8 +13,12 @@ and no camera picture.
 The semantic view (POST /api/semantic) runs a neural network on the processor of this
 machine at each request: it is for those who may command, never for a spectator.
 
-Three scenes, switched while running (POST /api/scene): "live", the robots of
-robots.json; "demo", the synthetic district of robots.demo.json; "camp", the
+GET /api/shared/<robot id> hands a robot's map to another Optimus, which fuses it with
+other robots' (a robot with `"source": "remote"` there, viewer/shared_map.py).
+
+Four scenes, switched while running (POST /api/scene): "live", the robots of
+robots.json; "irl", the physical robots of robots.irl.json, driven slowly and only
+on request; "demo", the synthetic district of robots.demo.json; "camp", the
 watch around a tent in a forest of robots.camp.json."""
 import functools
 import gzip
@@ -24,19 +28,27 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import urllib.parse
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import project
+from bodies import load_scene
+from perception import semantic
+from assistant.agent import Assistant
+from assistant.openai_client import OpenAIError
 from exploration.explore import Explorer
 from surveillance.watch import Watch
 from viewer.light import SEMANTIC_POINTS_MOST, STEP_M, pack_counts, packed_headers, thin_cloud
+from viewer.heatmap import CELL_M
+from viewer import shared_map
 from viewer.stream_worker import RobotWorker, ground_pool, calculate_ground
 
 ROOT = project.ROOT                    # configuration files
 WEB = Path(__file__).parent / 'web'    # the page
-SCENES = dict(live='robots.json', demo='robots.demo.json', camp='robots.camp.json')   # scene -> configuration file
+SCENES = dict(live='robots.json', irl='robots.irl.json', demo='robots.demo.json', camp='robots.camp.json')   # scene -> configuration file
 LABELS = dict(live=('Direct', 'Les robots en direct'),
+              irl=('IRL', 'Les robots physiques, en direct — ils ne bougent que sur ordre'),
               demo=('Démo 1', 'Démo 1 — un quartier simulé, trois robots l’explorent ; rien n’est envoyé aux vrais robots'),
               camp=('Démo 2', 'Démo 2 — un bivouac en forêt : trois robots font des rondes à 50 m autour de la tente '
                               'et repèrent qui s’en approche ; rien n’est envoyé aux vrais robots'))
@@ -62,6 +74,10 @@ def connect(configs, pool):
     WORKERS, SOURCES = {}, []
     ros = None
     for config in configs:
+        if config.get('source') == 'remote':
+            # Its map comes ready-made from the Optimus of its own computer (viewer/shared_map.py).
+            WORKERS[config['id']] = shared_map.RemoteWorker(config, pool)
+            continue
         worker = RobotWorker(config, pool)
         WORKERS[config['id']] = worker
         try:
@@ -98,7 +114,8 @@ def connect(configs, pool):
 def open_scene(name):
     """Start the robots and the exploration of a scene; they become the ones served."""
     global SCENE, WORKERS, SOURCES, EXPLORER, WATCH
-    config = json.loads((ROOT/SCENES[name]).read_text())
+    config = load_scene(ROOT/SCENES[name])     # each robot with the body of its model
+    semantic.use_classes(config.get('semantic_classes', 'outdoor'))
     workers, sources = connect(config['robots'], POOL)
     explorer = Explorer(workers, config.get('exploration'))
     watch = Watch(workers, config['surveillance']) if config.get('surveillance') else None
@@ -150,6 +167,16 @@ def switch_scene(name):
         return True
 
 
+# The assistant one talks to (assistant/agent.py): it gives orders to the robots of the
+# scene being shown, through the exploration, as the buttons of the page do.
+# OPTIMUS_ASSISTANT=0 turns it off: no button on the page, no /api/assistant (the Patrol,
+# whose operator does not want it, 3 Dec 2026).
+ASSISTANT_ON = os.environ.get('OPTIMUS_ASSISTANT', '1') != '0'
+ASSISTANT = Assistant(ROOT/'.env.assistant', lambda: (WORKERS, EXPLORER, SCENE, SCENE_LIST), switch_scene,
+                      env=(ROOT/'.env', ROOT.parent/'.env'))
+AUDIO_MOST = 8 << 20       # bytes of one recording (a minute of speech is well under 1 MB)
+
+
 class Handler(BaseHTTPRequestHandler):
     def local(self):
         """The request comes from the machine that runs the viewer: over the loopback,
@@ -178,12 +205,38 @@ class Handler(BaseHTTPRequestHandler):
                 exploration['map_version'] -= exploration['map_version'] % REMOTE_EXPLORE_EVERY
             data = json.dumps(dict(robots=[worker.status(light=spectator) for worker in WORKERS.values()],
                                    exploration=exploration, watch=WATCH.status() if WATCH else None,
-                                   viewer=dict(local=self.may_command(), light=spectator), scene=scene,
+                                   viewer=dict(local=self.may_command(), light=spectator,
+                                               assistant=ASSISTANT_ON), scene=scene,
                                    scenes=SCENE_LIST),
                               allow_nan=False).encode()
             content_type = 'application/json; charset=utf-8'
+        elif path == '/api/heatmap':
+            data = json.dumps(dict(scene=scene, cell_m=CELL_M,
+                                   robots={rid: worker.heat_snapshot() for rid, worker in WORKERS.items()}),
+                              allow_nan=False).encode()
+            content_type = 'application/json; charset=utf-8'
+        elif path.startswith('/api/shared/'):
+            # A robot's map for another Optimus, which fuses it with other robots'
+            # (viewer/shared_map.py): ?since=<newest column time it has>&epoch=<of which map>
+            worker = WORKERS.get(urllib.parse.unquote(path[len('/api/shared/'):]))
+            if worker is None:
+                self.send_error(404)
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                score = int(query.get('score', [shared_map.SCORE])[0])
+                since = float(query['since'][0]) if 'since' in query else None
+                epoch = int(query['epoch'][0]) if 'epoch' in query else None
+            except ValueError:
+                self.send_error(400)
+                return
+            data, header_bytes = shared_map.export(worker, score, since, epoch)
+            headers = {'X-Metadata-Bytes': str(header_bytes)}
+            content_type = 'application/octet-stream'
         elif path == '/api/explore/map':
-            data, version = EXPLORER.binary()
+            # ?robot=<id>: the map as that robot's body can drive it (exploration/explore.py)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            data, version = EXPLORER.binary(query.get('robot', [None])[0])
             headers = {'X-Version': str(version-version % REMOTE_EXPLORE_EVERY if spectator else version)}
             content_type = 'application/octet-stream'
         elif path.startswith('/api/camera/') or (path.startswith('/api/cloud/') and path.endswith('/rgb')):
@@ -226,7 +279,22 @@ class Handler(BaseHTTPRequestHandler):
             headers['X-Version'] = str(version)
             headers['X-Epoch'] = str(epoch)
             content_type = 'application/octet-stream'
-        elif path in ('/', '/app.js', '/style.css', '/cloud_renderer.js'):
+        elif path in ('/api/assistant', '/api/assistant/models'):
+            # Settings of the assistant (the key itself never leaves this machine) and the
+            # models its key may use. For those who may command only.
+            if not ASSISTANT_ON:
+                self.send_error(404)
+                return
+            if not self.may_command():
+                self.send_error(403)
+                return
+            try:
+                answer = ASSISTANT.public() if path == '/api/assistant' else ASSISTANT.models()
+            except OpenAIError as error:
+                answer = dict(error=str(error))
+            data = json.dumps(answer).encode()
+            content_type = 'application/json; charset=utf-8'
+        elif path in ('/', '/app.js', '/assistant.js', '/style.css', '/cloud_renderer.js'):
             name = 'index.html' if path == '/' else path[1:]
             data = (WEB / name).read_bytes()
             content_type = {'html':'text/html','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
@@ -258,10 +326,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """/api/explore {"action": "start" | "stop" | "reset"}, {"action": "goto", "robot": id, "x": m, "y": m},
-        {"action": "release", "robot": id}, /api/scene {"scene": "live" | "demo" | "camp"} and
+        {"action": "release", "robot": id}, /api/scene {"scene": "live" | "irl" | "demo" | "camp"} and
         /api/semantic {"robot": id, "since": revision the page has}.
         Only from the machine that runs the viewer, or from an operator's address."""
         path = self.path.split('?')[0]
+        if path.startswith('/api/assistant/') and ASSISTANT_ON:
+            return self.assistant_request(path)
         if path not in ('/api/explore', '/api/scene', '/api/semantic'):
             self.send_error(404)
             return
@@ -308,6 +378,61 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def assistant_request(self, path):
+        """POST /api/assistant/settings {key, chat_model, stt_model, tts_model, voice, speak, language},
+        /api/assistant/message {text, history} -> {reply, actions},
+        /api/assistant/transcribe (the recording as the body, Content-Type audio/...) -> {text},
+        /api/assistant/speech {text} -> MP3. For those who may command; the API key can
+        only be set from the machine that runs the viewer (it would cross the network in clear)."""
+        if not self.may_command():
+            self.send_error(403, 'Only the machine running the viewer or an operator may command')
+            return
+        kind = self.headers.get('Content-Type', '').split(';')[0].strip()
+        audio = path == '/api/assistant/transcribe'
+        # Neither JSON nor audio can be sent here by a page of another site without a
+        # preflight we never grant.
+        if (not kind.startswith('audio/')) if audio else kind != 'application/json':
+            self.send_error(415)
+            return
+        length = int(self.headers.get('Content-Length', 0))
+        if length > (AUDIO_MOST if audio else 65536):
+            self.send_error(413)
+            return
+        content_type, status = 'application/json; charset=utf-8', 200
+        try:
+            payload = self.rfile.read(length)
+            if audio:
+                data = json.dumps(dict(text=ASSISTANT.transcribe(payload, kind))).encode()
+            else:
+                body = json.loads(payload or b'{}')
+                if path == '/api/assistant/settings':
+                    if 'key' in body and not self.local():
+                        self.send_error(403, 'The API key can only be set on the machine running the viewer')
+                        return
+                    data = json.dumps(ASSISTANT.update(body)).encode()
+                elif path == '/api/assistant/message':
+                    data = json.dumps(ASSISTANT.message(str(body['text']), body.get('history') or ())).encode()
+                elif path == '/api/assistant/speech':
+                    data, content_type = ASSISTANT.speech(str(body['text'])), 'audio/mpeg'
+                else:
+                    self.send_error(404)
+                    return
+        except OpenAIError as error:
+            data, status = json.dumps(dict(error=str(error))).encode(), 502
+            content_type = 'application/json; charset=utf-8'
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send_error(400)
+            return
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def semantic_response(self, worker, camera, since):
         """Answer of /api/semantic: UTF-8 JSON (state, legend, the mask as an indexed
@@ -360,7 +485,7 @@ if __name__ == '__main__':
     if len(sys.argv) > 1:
         first = next((name for name, file in SCENES.items() if file == sys.argv[1]), 'live')
         SCENES[first] = sys.argv[1]
-    config = json.loads((ROOT/SCENES[first]).read_text())
+    config = load_scene(ROOT/SCENES[first])
     POOL = ground_pool(config.get('ground_workers',3))
     warmups = [POOL.submit(calculate_ground,np.empty((0,3)),np.zeros(3),{})
                for _ in range(config.get('ground_workers',3))]

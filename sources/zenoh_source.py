@@ -16,6 +16,7 @@ local ROS installation. Each robot owns its transform buffer: several robots may
 reuse the same frame names (odom, base_link) without mixing their poses.
 """
 from bisect import bisect_right
+import json
 import struct
 import threading
 import time
@@ -286,7 +287,10 @@ class ZenohSource:
         self.last_stamp = None
         settings = zenoh.Config()
         settings.insert_json5('mode', '"client"')
-        settings.insert_json5('connect/endpoints', f'["{config["endpoint"]}"]')
+        # One router, or several to try: on a network whose routers are linked, any
+        # of them gives the robot, and addresses handed out by DHCP move.
+        endpoints = config['endpoint'] if isinstance(config['endpoint'], list) else [config['endpoint']]
+        settings.insert_json5('connect/endpoints', json.dumps(endpoints))
         settings.insert_json5('scouting/multicast/enabled', 'false')
         self.session = zenoh.open(settings)
         prefix = config.get('key_prefix', '').strip('/')
@@ -297,6 +301,10 @@ class ZenohSource:
                     (config.get('tf_topic', 'tf'), self.transforms)]
         if config.get('odom_topic', 'odom'):
             handlers.append((config.get('odom_topic', 'odom'), self.odometry))
+        if config.get('reset_topic'):
+            # std_msgs/UInt32 counting the resets of the odometry: after one, the
+            # map drawn so far is no longer in the same frame.
+            handlers.append((config['reset_topic'], lambda data: worker.reset(struct.unpack_from('<I', data, 4)[0])))
         self.subscribers = [self.session.declare_subscriber(key(name), self.guard(handler))
                             for name, handler in handlers]
         topic = config.get('cmd_vel_topic')

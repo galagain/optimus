@@ -16,13 +16,13 @@ ZERO = b'\x00\x01\x00\x00'+struct.pack('<6d', 0, 0, 0, 0, 0, 0)   # geometry_msg
 
 
 def brake(targets, seconds=2.0):
-    """targets: {endpoint: [cmd_vel key, ...]}."""
+    """targets: {JSON list of the endpoints to try: [cmd_vel key, ...]}."""
     import zenoh
     for endpoint, keys in targets.items():
         try:
             settings = zenoh.Config()
             settings.insert_json5('mode', '"client"')
-            settings.insert_json5('connect/endpoints', f'["{endpoint}"]')
+            settings.insert_json5('connect/endpoints', endpoint)
             settings.insert_json5('scouting/multicast/enabled', 'false')
             session = zenoh.open(settings)
             publishers = [session.declare_publisher(key) for key in keys]

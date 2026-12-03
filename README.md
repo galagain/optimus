@@ -9,11 +9,16 @@ autour d'un poste pour signaler qui s'en approche.
   dynamique ; carte d'élévation ; objets mobiles suivis avec leur vitesse.
 - **Fusionner** : les cartes des robots dans un repère commun, contrôlées en
   continu pour qu'un changement de repère ne les dédouble pas.
-- **Explorer** : une carte de traversabilité partagée, des zones à découvrir
+- **Explorer** : une carte de traversabilité partagée qui ne garde que ce qui
+  reste, et pour chaque robot sa propre vue, faite de ses derniers scans, de ce qu'il
+  peut franchir maintenant ; des zones à découvrir
   réparties entre les robots, des trajets et des commandes de vitesse ; pour un robot
   voiture (le Patrol), des trajets qui respectent son rayon de braquage, marche
   arrière comprise.
 - **Diriger** : un clic sur un robot, un clic sur la carte, et il y va.
+- **Parler** : « Optimus, fais avancer le scout d'un mètre », « lance Alpha en
+  exploration » — un assistant (OpenAI) transforme la phrase, dite ou écrite, en
+  ordres pour les robots, et répond à voix haute.
 - **Surveiller** : des rondes dans un rayon donné autour d'un poste ; les
   personnes vues par les robots deviennent des contacts, identifiés comme alliés
   ou ennemis, avec une alerte quand un ennemi entre dans le cercle intérieur.
@@ -30,15 +35,25 @@ python3 tools/install_dependencies.py    # une fois : SciPy et Zenoh dans vendor
 ./run_local.sh robots.demo.json          # démo 1, le quartier, sans robot : http://localhost:8091
 ./run_local.sh robots.camp.json          # démo 2, le bivouac en forêt
 ./run_local.sh robots.demo.car.json      # démo 1 avec des robots voiture (Hybrid A*, marche arrière)
+./run_local.sh robots.irl.json           # les robots physiques : http://localhost:8092
+./run_local.sh robots.fusion.json        # carte commune du Patrol et du Scout : http://localhost:8093
 ./run_local.sh                           # les robots de robots.json : http://localhost:8090
 PORT=8091 ./run_local.sh                 # idem sur un autre port
 ./start.sh                               # dans le conteneur ROS 2, pour les robots reçus par ROS
 ```
 
 `run_local.sh` compile le module natif au besoin, puis lance `python3 -m
-viewer.server`. Trois boutons de la page passent d'une scène à l'autre sans
+viewer.server`. Quatre boutons de la page passent d'une scène à l'autre sans
 relancer : les robots en direct (ici **Isaac Sim**, le nom donné par `"label"`
-dans `robots.json`), **Démo 1** et **Démo 2**.
+dans `robots.json`), **IRL**, **Démo 1** et **Démo 2**.
+
+**IRL** montre les robots physiques de `robots.irl.json`, reçus par Zenoh : le
+LiDAR en direct et la carte. Ils ne bougent que sur ordre — **Explorer**, ou un
+clic sur un robot puis sur la carte — et lentement (`"exploration"` : 0,3 m/s,
+0,5 rad/s, 20 m autour du départ). Retirer `cmd_vel_topic` et `explore` d'un
+robot le remet en lecture seule. Attention : les routeurs Zenoh du réseau sont
+reliés entre eux, donc une commande publiée sur `scout/cmd_vel` atteint tout ce
+qui écoute cette clé, simulateur comme robot physique.
 
 ## Organisation
 
@@ -49,16 +64,18 @@ Chaque dossier a son propre README, qui explique sa partie en détail.
 | [viewer/](viewer/) | Le serveur HTTP, le traitement de chaque robot, la page web | [viewer/README.md](viewer/README.md) |
 | [perception/](perception/) | Du scan à la carte : sol, dynamique, élévation, objets, cohérence, caméra | [perception/README.md](perception/README.md) |
 | [sources/](sources/) | D'où viennent les scans : ROS 2, Zenoh, monde simulé de la démo | [sources/README.md](sources/README.md) |
-| [exploration/](exploration/) | Carte de traversabilité, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
+| [assistant/](assistant/) | Optimus, l'assistant à qui l'on parle : OpenAI, outils, réglages | [assistant/README.md](assistant/README.md) |
+| [exploration/](exploration/) | Carte commune et vue de chaque robot, répartition des zones, trajets, conduite, rondes | [exploration/README.md](exploration/README.md) |
 | [surveillance/](surveillance/) | Garde d'un poste : contacts de la flotte, alliés et ennemis, alerte | [surveillance/README.md](surveillance/README.md) |
 | [tools/](tools/) | Outils en ligne de commande : dépendances, enregistrement, évaluation, vidéo | [tools/README.md](tools/README.md) |
 | [tests/](tests/) | Tests automatiques de chaque partie | [tests/README.md](tests/README.md) |
 | [docs/](docs/) | Rapport de stage et documents historiques | [docs/README.md](docs/README.md) |
 
-À la racine : `robots.json` (les robots en direct), `robots.demo.json` (démo 1, le
-quartier), `robots.demo.car.json` (la démo 1 avec des robots voiture),
-`robots.camp.json` (démo 2, le bivouac), `robots.patrol.json` (le Patrol), `run_local.sh` et `start.sh` (lancement), `project.py` (chemins du projet et
-dépendances de `vendor/`).
+À la racine : `robots.json` (les robots en direct), `robots.irl.json` (les robots
+physiques), `robots.fusion.json` (la carte commune du Patrol et du Scout), `robots.demo.json` (démo 1, le quartier), `robots.demo.car.json` (la démo 1
+avec des robots voiture), `robots.camp.json` (démo 2, le bivouac), `robots.patrol.json`
+(le Patrol), `bodies.json` (les gabarits des modèles de robots, ci-dessous), `run_local.sh`
+et `start.sh` (lancement), `project.py` (chemins du projet et dépendances de `vendor/`).
 
 ## Comment ça marche
 
@@ -74,7 +91,8 @@ dépendances de `vendor/`).
         │  5. objets mobiles              objects.Tracker
         ▼
   Explorer, un pour la flotte                                   exploration/explore.py
-        │  carte de traversabilité commune → zones, puis rondes → trajets → cmd_vel
+        │  carte de traversabilité commune → zones, puis rondes
+        │  vue de chaque robot (ses derniers scans) → trajets → cmd_vel
         │
   Watch, si la scène a un poste à garder                        surveillance/watch.py
         │  objets suivis par tous les robots → contacts → allié / ennemi → alerte
@@ -105,32 +123,64 @@ Par robot, l'essentiel :
 | Clé | Rôle |
 |---|---|
 | `id`, `name`, `color` | identifiant, nom affiché, couleur |
-| `source` | `ros` (défaut), `zenoh` ou `demo` — voir [sources/README.md](sources/README.md) |
+| `source` | `ros` (défaut), `zenoh`, `demo` ou `remote` (un robot dont la carte est construite par un autre Optimus) — voir [sources/README.md](sources/README.md) |
 | `endpoint`, `key_prefix` | routeur Zenoh et espace de noms du robot |
 | `topic`, `odom_topic`, `tf_topic`, `tf_static_topic` | topics du nuage, de l'odométrie, des transformations |
 | `frame`, `base_frame` | repère de la carte et repère du robot |
 | `aligned`, `alignment` | robot recalé dans le repère commun, et son recalage `[x m, y m, angle °]` |
+| `beside` | où le robot se tient, au lancement, à côté d'un autre : `{"robot": id, "offset": [m devant lui, m à sa gauche, cap en ° par rapport au sien]}`, de milieu à milieu, au mètre ruban. Sa carte est posée une fois dans le repère de cet autre robot ; la comparaison des cartes reprend ensuite ce que le ruban a laissé (jusqu'à 3 m et 12°). Voir [sources/README.md](sources/README.md), « Carte commune » |
 | `explore`, `cmd_vel_topic` | robot ouvert à l'exploration, et topic de commande |
 | `base_to_centre_m` | distance du repère du robot au milieu du robot, vers l'avant (0,325 : le `base_link` du Patrol est au sol sous l'essieu arrière ; la carte et l'exploration placent un robot par son milieu) |
-| `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (1,0 : le lidar du Patrol voit le robot lui-même ; même limite que son odométrie, `rko_lio.yaml`) |
+| `min_range_m` | les retours plus proches du lidar que cette distance sont ignorés (0,7 pour le Patrol : en 80 tours mesurés en roulant, son lidar ne donne aucun retour à moins de 0,78 m et ne voit rien du robot lui-même ; la limite de 1,0 m d'avant, reprise de son odométrie, écartait 930 retours par tour entre 0,9 et 1,0 m, tous d'objets réels) |
+| `blind_range_m` | distance sous laquelle le lidar ne donne aucun retour (0,8 pour le Patrol) : en marche arrière, le contrôle en direct d'un robot voiture regarde le long du trajet jusqu'à 0,4 m au-delà de ce que le lidar ne voit pas (`seen_from_m`). Sans ce réglage, le couloir habituel |
 | `deskew`, `point_time_field`, `point_time_unit_s` | chaque point du tour de lidar placé avec la pose qu'avait le capteur à son instant, au lieu de la pose à la date du scan. Un tour dure 0,1 s : à 0,4 m/s en braquant, un mur à 5 m se décalait de 15 cm d'un bout du tour à l'autre, et un objet fixe passait pour mobile. L'heure de chaque point vient du champ `point_time_field` du nuage (`time`, en secondes : Velodyne ; un Ouster : `t`, en nanosecondes, `point_time_unit_s` 1e-9). Nuage daté à la fin du tour (Velodyne) ou à son début (Ouster : chaque scan attend alors la pose de la fin de son tour). Sans `deskew`, rien ne change. 2 ms par tour sur un PC |
 | `sensor_height_m` | hauteur du lidar au-dessus du sol (0,74) : le sol sous le robot est connu, il n'est plus deviné dans le scan. Sans ce réglage il est deviné, ce qui suppose un lidar qui voit le sol tout près ; celui du Patrol ne le voit pas à moins de 2,8 m |
 | `ground_max_rise_deg`, `ground_rise_margin_m` | robot sur un sol construit (hall, parking) : n'est « sol » que ce qui reste à moins de `ground_rise_margin_m` (0,06 m) du plan sous le robot, plus ce qu'une inclinaison de `ground_max_rise_deg` (0,5°) ajoute avec la distance. Sans ces réglages, un objet vu là où le lidar ne voit pas le sol (avant 2,8 m, entre deux nappes, au-delà de 14 m) est pris pour une butte, et la carte se couvre de fausses pentes. Le prix : une rampe plus raide que cette inclinaison devient un obstacle ; sur un site à rampes ou en terrain naturel, monter `ground_max_rise_deg` ou retirer les deux réglages |
 | `ground_floor_band_m` | un point à moins de cette distance (0,15 m) du sol trouvé reste « sol » même au pied d'un objet : dans un hall, chaque nappe au sol finit contre un mur ou un meuble, et un quart du vrai sol était écarté |
-| `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
+| `drop_max_fall_deg`, `drop_margin_m` | robot sur un sol de niveau : repère **où le sol manque** (escalier qui descend, bord de quai, fosse), `perception/floor_watch.py`. Le sol est le plan sous le robot, autorisé à descendre de `drop_max_fall_deg` (3° pour le Patrol) ; un retour plus de `drop_margin_m` (0,20 m) sous ce plan a traversé le sol. Sans `drop_max_fall_deg` (dehors, où le terrain descend vraiment), rien n'est surveillé. Demande `sensor_height_m` |
+| `lowest_ring_deg` | angle de l'anneau le plus bas du lidar (−15 pour un VLP-16) : le bord intérieur du champ théorique de la vue *Heat map* |
+| `body` | le gabarit du modèle de robot dans `bodies.json` (`hunter_2`, `scout_2`, `unitree_a2`) : le robot en reçoit toutes les clés, celles écrites dans son entrée passent devant |
+| `robot_radius_m`, `body_radius_m`, `safety_m`, `width_m` | taille du robot pour la carte : cercle autour de lui, cercles d'un robot voiture, distance gardée aux obstacles au-delà, largeur (couloir des contrôles en direct). À défaut, ceux de `exploration` |
+| `max_step_m`, `height_m`, `max_slope_deg` | ce que le robot franchit (il roule ou marche sur ce qui est plus bas), ce sous quoi il passe (ce qui pend plus haut), la pente qu'il monte. Voir « Gabarits » ci-dessous |
+| `speed_mps` | vitesse de ce robot en exploration (à défaut, celle de `exploration`) |
+| `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m`, `steer_at_rest`, `wheelbase_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
 | `camera` | active la caméra à la demande. Robot Zenoh : `true` (Scout et Husky dans Isaac Sim). Robot ROS : `{"image_topic", "info_topic", "lidar_calibration", "image_delay_s"}` (le Patrol, voir [sources/README.md](sources/README.md)) |
+| `scan_age_max_s` | sur une machine qui ne suit plus, un scan qui a attendu plus longtemps que cela (0,5 s) cède sa place au suivant : le robot roule sur ce que son lidar voit maintenant. `null` : tous les scans sont traités, quel que soit leur retard |
 | `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |
 
 Les réglages de détection (`ground_*`, `dynamic_ratio`, `track_*`, `check_*`…) sont
 décrits dans [perception/README.md](perception/README.md).
 
+### Gabarits : `bodies.json`
+
+La carte est commune à la flotte, mais chaque robot la lit avec sa taille. Chaque colonne de
+la carte garde, par tranche de hauteur au-dessus du sol (0,10 / 0,20 / 0,35 / 0,50 / 0,70 /
+1,00 / 1,30 / 1,80 / 2,50 m), l'évidence qu'il s'y trouve quelque chose. Un robot n'est
+gêné que par les tranches comprises entre `max_step_m` et `height_m` : le quadrupède passe
+sous une table qui arrête le Patrol, le Patrol s'arrête devant un chemin de câbles que le
+quadrupède enjambe. Une tranche à cheval sur la limite compte en entier (une marche de
+0,15 m se lit à partir de 0,10 m). Chaque robot a sa propre carte de coût et sa propre vue
+locale, et la page montre celle du robot choisi, avec deux classes de plus : « Passe
+dessous » et « Franchissable ».
+
+Un gabarit par modèle, à corriger d'après la fiche du constructeur ou une mesure :
+
+| Gabarit | Ce qu'il contient |
+|---|---|
+| `hunter_2` | AgileX Hunter 2.0 (le Patrol) : manuel (0,98 × 0,745 m, garde au sol 0,105 m) et rayon de braquage mesuré. `height_m` est dans l'entrée du robot, avec son mât |
+| `scout_2` | AgileX Scout 2.0 : fiche du constructeur, à vérifier sur votre modèle |
+| `unitree_a2` | Unitree A2 : fiche du constructeur (0,82 × 0,44 × 0,57 m, marche de 30 cm, 45°), ramenée à des valeurs d'exploitation |
+
+Un robot sans `max_step_m` ni `height_m` garde la bande unique d'avant (0,2 à 1,3 m) : les
+scènes de simulation ne changent pas.
+
 ## Interface
 
 - **Optimus** (en haut à gauche) : affiche ou masque la liste des robots. Chaque
   carte montre le scan en direct du robot et sa tâche ; un clic la suit.
-- **Barre du bas** : Isaac Sim / Démo 1 / Démo 2 · Explorer / Arrêter · couleurs
-  (Classes, Élévation, Exploration, RGB, Visualisation sémantique, Robots) · recentrer, exporter en PLY,
-  réinitialiser la carte.
+- En bas, choisissez la scène **Isaac Sim**, **IRL**, **Démo 1** ou **Démo 2**.
+- La rangée juste au-dessus regroupe **Explorer / Arrêter**, **Vocal** et les modes d’affichage de la carte.
+- En haut, la légende suit l’affichage choisi. Les boutons à sa droite permettent de recentrer la carte, de l’exporter en PLY et de la réinitialiser.
 - **Mini-carte** (en haut à droite) : tout le terrain vu de dessus ; un clic y
   centre la vue. **m² explorés** en bas à gauche.
 - **Envoyer un robot à un point** : un clic sur un robot — sur la carte, ou sur sa
@@ -262,9 +312,15 @@ Ce qui a été vu sur le vrai robot :
 - Vu sur ces données réelles, non corrigé :
   - un sol brillant renvoie des points sous le sol (le reflet des murs) ; ils ne sont
     plus classés sol, mais restent dans la carte ;
-  - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demande une
-    allée de 1,4 m : le robot (0,75 m de large) refuse des passages où il tiendrait, par
-    exemple entre un autre robot garé et le garde-corps vitré du hall ;
+  - le modèle du corps (trois cercles de 0,45 m, plus 0,25 m de sécurité) demandait une
+    allée de 1,4 m : le robot (0,75 m de large) refusait des passages où il tiendrait, par
+    exemple entre un autre robot garé et le garde-corps vitré du hall. Depuis le 3 déc. 2026,
+    0,10 m de sécurité (gabarit `hunter_2`) : sur la carte réelle de ce jour-là, 43 % de
+    terrain libre en plus (28 → 40 m²). Le couloir surveillé devant lui suit sa largeur
+    (0,47 m de chaque côté au lieu de 0,55). Le même jour, plus tard : quatre cercles de
+    0,40 m et 0,05 m de sécurité sur le Patrol (obstacles tenus à 0,45 m, couloir de 0,42 m
+    de chaque côté), pour une allée de 1,0 m entre obstacles au lieu de 1,25 m ; les roues
+    avant braquées à fond n'ont alors plus de marge (`exploration/README.md`) ;
   - les retours à moins de 1 m du lidar sont ignorés (`min_range_m`, le corps du robot) :
     rien n'est vu à moins de 0,25 m devant le pare-chocs, de 0,8 m derrière, de 0,6 m sur
     les côtés ; et un objet plus bas que 0,74 m − 0,27 × sa distance au lidar passe sous

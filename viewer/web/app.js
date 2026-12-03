@@ -11,6 +11,7 @@ let robots = [], focus = null;      // focus: the robot being followed, or null 
 let selected = null;                // the robot picked to be sent somewhere: the next click on the map is its order
 let mode = 'classes', connected = false, framed = false;
 let follow = true, aim = null;      // camera: follows the map until the user moves it
+let assistantOn = true;             // the voice assistant is served (OPTIMUS_ASSISTANT)
 let spectator = false;              // viewing from another machine that is not an operator: nothing to command
 let remote = false;                 // viewing from another machine, operator or not: lighter data, asked less often
 let scene = null, switching = false; // what the server shows: the 'live' robots or one of the local demos
@@ -18,8 +19,10 @@ let sceneList = [];                 // the scenes the server offers: [{id, label
 let mission = null;                 // exploration: tasks, zones, state (from /api/state)
 let watch = null;                   // surveillance of a post: perimeter and contacts, when the scene has one
 let missionRows = null, missionMesh = null, missionVersion = 0, missionLoading = false;
+let missionFor = null;              // the robot whose body the exploration map is drawn for
 let minimap = null;                 // the raster shown top right, with its screen-to-world mapping
 const rasters = {};                 // minimap rasters, rebuilt only when their data changes
+let heat = null, heatRequest = null, nextHeatPoll = 0;
 let listed = false;                 // robot list shown (click on the title)
 try { listed = localStorage.getItem('optimus-robots') === '1'; } catch (error) { /* private browsing */ }
 let zoom = 12, center = [0, 0, 0], azimuth = Math.PI / 4, elevation = .7;
@@ -102,8 +105,8 @@ function options() {
   const [low, high] = heightRange(), surface = mode === 'elevation' || mode === 'explore';
   return {...basis(), width, height, zoom, center, low, high, contour: contourStep(low, high),
           far: Math.max(20, Math.hypot(width, height) / zoom),
-          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3, semantic: 3}[mode],
-          noTrace: mode === 'explore',   // past motion would clutter the exploration map
+          mode: {classes: 0, elevation: 1, robot: 2, explore: 0, rgb: 3, semantic: 3, heatmap: 3}[mode],
+          noTrace: mode === 'explore' || mode === 'heatmap',
           // The terrain surface replaces the ground points in the elevation and exploration views.
           hide: [0, 1, 2, 3].map(k => hidden.has(k) || (surface && k === 1 && terrains(shown()).length > 0))};
 }
@@ -192,6 +195,126 @@ function software(list, view, grounds) {
   buffer.getContext('2d').putImageData(image, 0, 0);
   ctx.drawImage(buffer, 0, 0, w, h);
 }
+// Heat map: how much each robot's lidar has touched each place since its map began, the
+// floor and what stands on it (viewer/heatmap.py), painted like a map of where people
+// run: nearly black where it hardly touched anything, then red, orange and white.
+const HEAT_STOPS = [[0, [34, 6, 44]], [.2, [84, 10, 44]], [.4, [158, 18, 28]], [.58, [224, 52, 14]],
+                    [.74, [252, 128, 20]], [.88, [255, 208, 66]], [1, [255, 250, 222]]];
+const HEAT_BANDS = 32;                           // the 255 levels are painted in this many colours
+const HEAT_FIELD = 'rgba(255, 232, 196, .75)';   // the dashed circles of the theoretical field
+function heatColor(share) {
+  let k = 1;
+  while (k < HEAT_STOPS.length - 1 && HEAT_STOPS[k][0] < share) k++;
+  const [from, low] = HEAT_STOPS[k - 1], [to, high] = HEAT_STOPS[k];
+  const mix = Math.min(1, Math.max(0, (share - from) / (to - from)));
+  const channels = low.map((value, index) => Math.round(value + (high[index] - value) * mix));
+  return `rgba(${channels.join(', ')}, ${(.5 + .5 * Math.min(1, share / .4)).toFixed(2)})`;
+}
+const HEAT_COLORS = Array.from({length: HEAT_BANDS}, (_, band) => heatColor((band + .5) / HEAT_BANDS));
+let heatLayer = null;                            // the heat alone, to lay it twice: as a halo, then sharp
+function bytes(text) {
+  const binary = atob(text), data = new Uint8Array(binary.length);
+  for (let k = 0; k < binary.length; k++) data[k] = binary.charCodeAt(k);
+  return data;
+}
+async function loadHeat() {
+  if (heatRequest || performance.now() < nextHeatPoll || document.hidden) return;
+  const request = heatRequest = {};
+  nextHeatPoll = performance.now() + 2000;
+  try {
+    const response = await fetch('/api/heatmap', {signal: AbortSignal.timeout(3500)});
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (heatRequest !== request || data.scene !== scene) return;
+    for (const robot of Object.values(data.robots)) {
+      if (!robot.heat) continue;
+      robot.heat.levels = bytes(robot.heat.levels);
+      robot.heat.heights = bytes(robot.heat.heights);
+    }
+    heat = data;
+    $('heat-note').textContent = 'Retours du LiDAR cumulés depuis le début de la carte, échelle logarithmique';
+  } catch {
+    if (heatRequest === request) $('heat-note').textContent = 'Données indisponibles';
+  } finally {
+    if (heatRequest === request) heatRequest = null;
+    requestDraw();
+  }
+}
+
+// A dashed circle on the ground, `radius` metres around (x, y) at height z.
+function groundCircle(x, y, z, radius, axes) {
+  ctx.beginPath();
+  for (let step = 0; step <= 96; step++) {
+    const angle = step * Math.PI / 48;
+    const point = project([x + radius * Math.cos(angle), y + radius * Math.sin(angle), z], axes);
+    if (step) ctx.lineTo(...point); else ctx.moveTo(...point);
+  }
+  ctx.stroke();
+}
+
+// The cells of one robot's heat, as one outline per colour band. The view has no
+// perspective: a cell is the same parallelogram everywhere, moved by its indices and height.
+function heatOutlines(picture, size, axes, outlines) {
+  const [x0, y0] = project([0, 0, 0], axes);
+  const [ix, iy] = project([size, 0, 0], axes), [jx, jy] = project([0, size, 0], axes);
+  const [zx, zy] = project([0, 0, 1], axes);
+  const ax = ix - x0, ay = iy - y0, bx = jx - x0, by = jy - y0, cx = zx - x0, cy = zy - y0;
+  const {i0, j0, width: columns, height: rows, z0, z_step_m: step, levels, heights} = picture;
+  for (let b = 0; b < rows; b++) for (let a = 0; a < columns; a++) {
+    const level = levels[b * columns + a];
+    if (!level) continue;
+    const z = z0 + heights[b * columns + a] * step;
+    const x = x0 + (i0 + a) * ax + (j0 + b) * bx + z * cx, y = y0 + (i0 + a) * ay + (j0 + b) * by + z * cy;
+    if (x < -40 || y < -40 || x > width + 40 || y > height + 40) continue;
+    const outline = outlines[Math.min(HEAT_BANDS - 1, Math.floor((level - 1) * HEAT_BANDS / 255))];
+    outline.moveTo(x, y); outline.lineTo(x + ax, y + ay);
+    outline.lineTo(x + ax + bx, y + ay + by); outline.lineTo(x + bx, y + by);
+    outline.closePath();
+  }
+}
+
+function drawHeat(visible) {
+  if (!heat) return;
+  const included = visible.filter(robot => heat.robots[robot.id]?.epoch === robot.epoch);
+  const axes = basis();
+  if (!heatLayer) heatLayer = document.createElement('canvas');
+  if (heatLayer.width !== canvas.width || heatLayer.height !== canvas.height) {
+    heatLayer.width = canvas.width; heatLayer.height = canvas.height;
+  }
+  const layer = heatLayer.getContext('2d');
+  layer.clearRect(0, 0, heatLayer.width, heatLayer.height);
+  const outlines = Array.from({length: HEAT_BANDS}, () => new Path2D());
+  for (const robot of included) {
+    const picture = heat.robots[robot.id].heat;
+    if (picture) heatOutlines(picture, heat.cell_m, axes, outlines);
+  }
+  // Where two robots measured the same ground the brighter of the two shows: adding
+  // their colours turned the whole of a shared hall white.
+  layer.globalCompositeOperation = 'lighten';
+  outlines.forEach((outline, band) => { layer.fillStyle = HEAT_COLORS[band]; layer.fill(outline); });
+  ctx.save();
+  if ('filter' in ctx) {                         // the halo; a browser without it shows the heat sharp only
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.filter = `blur(${Math.max(3, Math.min(14, zoom * heat.cell_m * .8)).toFixed(1)}px)`;
+    ctx.globalAlpha = .55;
+    ctx.drawImage(heatLayer, 0, 0, width, height);
+    ctx.filter = 'none';
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.drawImage(heatLayer, 0, 0, width, height);
+  // Where each lidar could measure the ground in theory: between these two circles.
+  ctx.lineWidth = 1.5; ctx.setLineDash([7, 6]);
+  ctx.strokeStyle = HEAT_FIELD;
+  for (const robot of included) {
+    const field = heat.robots[robot.id].field;
+    if (!field) continue;
+    if (field.inner_m) groundCircle(field.x, field.y, field.z, field.inner_m, axes);
+    if (field.outer_m) groundCircle(field.x, field.y, field.z, field.outer_m, axes);
+  }
+  ctx.restore();
+}
+
 function path(robot) {
   const trail = robot.trail;
   if (!trail || trail.length < 2) return;
@@ -381,6 +504,16 @@ function tasks(now) {
   for (const robot of robots) {
     const task = taskOf(robot);
     if (!task || (focus && focus !== robot.id)) continue;
+    if (mission.local_radius_m > 0 && robot.pose) {
+      // Its own view: inside this circle the map is what its last scans see, nothing older.
+      ctx.globalAlpha = .28; ctx.strokeStyle = robot.color; ctx.lineWidth = 1; ctx.setLineDash([2, 5]);
+      ctx.beginPath();
+      for (let k = 0; k <= 48; k++) {
+        const a = k * Math.PI / 24, p = project([robot.pose[0] + mission.local_radius_m * Math.cos(a), robot.pose[1] + mission.local_radius_m * Math.sin(a), robot.pose[2]]);
+        k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
     if (task.manual) {
       // Where it was sent by hand: a diamond, which stays once the robot is there.
       const q = project(task.manual);
@@ -408,13 +541,18 @@ function tasks(now) {
   ctx.restore();
 }
 async function loadMission() {
-  if (missionLoading || !mission?.map_version || mission.map_version === missionVersion) return;
+  // The map of the robot picked on the page: each robot sees the ground as its body can
+  // drive it (a quadruped passes under a table that stops the Patrol).
+  const robot = selected;
+  const fresh = mission?.map_version === missionVersion && robot === missionFor;
+  if (missionLoading || !mission?.map_version || fresh) return;
   missionLoading = true;
   try {
-    const response = await fetch('/api/explore/map', {signal: AbortSignal.timeout(10000)});
+    const query = robot ? `?robot=${encodeURIComponent(robot)}` : '';
+    const response = await fetch(`/api/explore/map${query}`, {signal: AbortSignal.timeout(10000)});
     const version = Number(response.headers.get('X-Version')), buffer = await response.arrayBuffer();
     if (response.ok && buffer.byteLength % 16 === 0) {
-      missionRows = new Float32Array(buffer); missionVersion = version;
+      missionRows = new Float32Array(buffer); missionVersion = version; missionFor = robot;
       if (mode === 'explore') missionMesh = terrainMesh(missionRows, mission.cell || .25, true);
       else missionMesh = null;   // rebuilt when the exploration view is opened
       requestDraw();
@@ -533,19 +671,20 @@ function bounds(tables) {
 }
 function missionRaster() {
   if (!missionRows?.length) return null;
-  if (rasters.mission?.key === missionVersion) return rasters.mission;
+  if (rasters.mission?.rows === missionRows) return rasters.mission;
   const rows = missionRows, {x0, y0, y1, step, w, h} = bounds([rows]);
   const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
   const image = canvas.getContext('2d').createImageData(w, h), px = image.data;
   for (let i = 0; i < rows.length; i += 4) {
     const index = ((h - 1 - Math.floor((rows[i + 1] - y0) / step)) * w + Math.floor((rows[i] - x0) / step)) * 4;
     // Frontiers and obstacles win over free cells when several fall in one pixel.
-    if (px[index + 3] && rows[i + 3] < 3) continue;
+    const passable = rows[i + 3] < 3 || rows[i + 3] >= 6;
+    if (px[index + 3] && passable) continue;
     const color = TRAVERSE_RGB[rows[i + 3]] || TRAVERSE_RGB[1];
     px[index] = color[0]; px[index + 1] = color[1]; px[index + 2] = color[2]; px[index + 3] = 255;
   }
   canvas.getContext('2d').putImageData(image, 0, 0);
-  return (rasters.mission = {key: missionVersion, canvas, cell: mission?.cell || .25, step, x0, y1, w, h});
+  return (rasters.mission = {rows, canvas, cell: mission?.cell || .25, step, x0, y1, w, h});
 }
 function elevationRaster(visible) {
   const sources = visible.filter(r => r.elevationRows?.length);
@@ -653,12 +792,15 @@ function draw() {
   ctx.clearRect(0, 0, width, height);
   const view = options(), list = layers(visible), grounds = terrains(visible);
   if (!renderer?.draw(list, view, grounds)) software(list, view, grounds);
-  for (const robot of visible) path(robot);
   const now = performance.now();
-  perimeter(now);
-  tasks(now);
-  // With a watch, each person is drawn once, as the contact the fleet agreed on.
-  if (watch) contacts(now); else for (const robot of visible) objects(robot, now);
+  if (mode === 'heatmap') drawHeat(visible);
+  else {
+    for (const robot of visible) path(robot);
+    perimeter(now);
+    tasks(now);
+    // With a watch, each person is drawn once, as the contact the fleet agreed on.
+    if (watch) contacts(now); else for (const robot of visible) objects(robot, now);
+  }
   for (const robot of visible) marker(robot, visible.length > 1);
   explored();
   drawMinimap(visible);
@@ -667,8 +809,10 @@ function draw() {
   $('count').textContent = points ? `${number(points)} points` : '';
   $('empty').hidden = visible.length > 0;
   $('legend').hidden = mode !== 'classes';
+  $('semantic-legend').hidden = mode !== 'semantic';
   $('legend-explore').hidden = mode !== 'explore';
   $('legend-rgb').hidden = mode !== 'rgb';
+  $('legend-heatmap').hidden = mode !== 'heatmap';
   if (mode === 'rgb') {
     const painted = visible.reduce((sum, r) => sum + (r.rgbData?.length || 0) / 4, 0);
     const watching = visible.some(r => r.camera?.live);
@@ -958,6 +1102,7 @@ function cards() {
 }
 function refresh() {
   for (const button of document.querySelectorAll('[data-mode]')) button.classList.toggle('on', button.dataset.mode === mode);
+  document.querySelector('[data-mode=heatmap]').setAttribute('aria-pressed', String(mode === 'heatmap'));
   for (const button of document.querySelectorAll('[data-class]')) {
     const on = !hidden.has(Number(button.dataset.class));
     button.classList.toggle('on', on); button.setAttribute('aria-pressed', String(on));
@@ -981,6 +1126,10 @@ function refresh() {
   const button = $('explore');
   button.hidden = !mission?.available || spectator;
   $('reset').hidden = spectator;      // only the machine that runs the viewer commands
+  // The assistant gives orders: not for a spectator (assistant.js), nor where it is off (OPTIMUS_ASSISTANT=0).
+  $('talk').parentElement.hidden = spectator || !assistantOn;
+  if (!assistantOn) $('assistant').hidden = true;
+  if (spectator) $('assistant').hidden = true;
   button.parentElement.hidden = button.hidden;      // no empty group, no stray separator
   $('title').title = spectator ? 'Afficher ou masquer les robots — vous êtes spectateur, en lecture seule' : 'Afficher ou masquer les robots';
   if (mission?.available) {
@@ -1078,6 +1227,7 @@ async function loadMap(robot) {
 // The server changed scene: nothing of the previous one may stay on the page.
 function forget() {
   cancelSemantic();
+  heat = heatRequest = null; nextHeatPoll = 0;
   store.clear(); muted.clear(); robots = []; focus = null; selected = null;
   $('robots').replaceChildren();
   mission = null; missionRows = null; missionMesh = null; missionVersion = 0; watch = null;
@@ -1093,6 +1243,7 @@ async function poll() {
     mission = state.exploration || null;
     spectator = state.viewer?.local === false;
     remote = state.viewer?.light === true;
+    assistantOn = state.viewer?.assistant !== false;
     sceneList = state.scenes || [];
     if (scene !== null && state.scene !== scene) forget();     // other robots, another world: start clean
     if (state.scene !== scene) { scene = state.scene; mode = scene === 'demo' ? 'explore' : 'classes'; }
@@ -1111,6 +1262,7 @@ async function poll() {
       return Object.assign(robot, status);
     });
     connected = true;
+    if (mode === 'heatmap') loadHeat();
     for (const robot of robots) loadMap(robot);
     loadMission();
     await Promise.all(robots.filter(r => r.version !== r.scanVersion).map(r => loadCloud(r, 'scan')));
@@ -1132,6 +1284,11 @@ $('fit').onclick = () => { focus = null; refresh(); fit(); };
 function setMode(next) {
   if (mode === 'semantic' && next !== mode) cancelSemantic();
   mode = next;
+  if (mode === 'heatmap') {
+    if (!heat) $('heat-note').textContent = 'Chargement…';
+    loadHeat();
+  }
+  else { heat = heatRequest = null; nextHeatPoll = 0; }
   pollSemantic();
   if (mode === 'explore' && missionRows && !missionMesh) missionMesh = terrainMesh(missionRows, mission?.cell || .25, true);
   refresh();
