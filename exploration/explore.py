@@ -438,12 +438,22 @@ def build_map(columns, cell, robots, config, origin=None, blocked=(), memory=Non
     if not bodies:
         bodies = [robot_body({}, config)]
     pad = int(math.ceil((config['blind_radius_m']+2)/cell))
-    low = np.min([c[:, :2].min(axis=0) for c in columns], axis=0)
-    high = np.max([c[:, :2].max(axis=0) for c in columns], axis=0)
+    # The grid covers the ground the robots have seen, `pad` around it, and each robot's
+    # own view; not every column. A LiDAR in a hall catches a few walls 70 m away through
+    # the glazing: with them the grid of the Patrol was 105 m by 92 m for 50 m by 33 m of
+    # ground seen, and a planning cycle took 4 times longer (3 Dec 2026). What stands
+    # farther than `pad` from any ground seen is in nobody's way.
+    seen = [c[~np.isnan(c[:, 2]) & (c[:, 3] > 0), :2] for c in columns]
+    seen = [cells for cells in seen if len(cells)]
+    if not seen:
+        seen = [c[:, :2] for c in columns]           # no ground yet: everything
+    low = np.min([cells.min(axis=0) for cells in seen], axis=0)
+    high = np.max([cells.max(axis=0) for cells in seen], axis=0)
+    own = int(math.ceil(config['local_radius_m']/cell))
     for robot in robots:
         if robot['pose']:
             point = np.floor(np.array(robot['pose'][:2])/cell)
-            low, high = np.minimum(low, point), np.maximum(high, point)
+            low, high = np.minimum(low, point-own), np.maximum(high, point+own)
     x0, y0 = int(low[0])-pad, int(low[1])-pad
     shape = (int(high[1])-y0+pad+1, int(high[0])-x0+pad+1)
     grid = Grid(cell, x0, y0, shape)
@@ -553,6 +563,9 @@ def fuse_columns(columns, grid, config):
     sliced = np.zeros(shape, dtype=bool)
     for rows in columns:
         i, j = rows[:, 1].astype(np.int64)-grid.y0, rows[:, 0].astype(np.int64)-grid.x0
+        inside = (i >= 0) & (i < shape[0]) & (j >= 0) & (j < shape[1])
+        if not inside.all():                 # columns far from any ground seen (build_map)
+            rows, i, j = rows[inside], i[inside], j[inside]
         seen = ~np.isnan(rows[:, 2]) & (rows[:, 3] > 0)
         weight[i[seen], j[seen]] += rows[seen, 3]
         total[i[seen], j[seen]] += rows[seen, 3]*rows[seen, 2]
@@ -1254,6 +1267,8 @@ class Explorer:
         for worker, rows in zip(aligned, columns):
             if len(rows) and rows.shape[1] > 6 and len(aligned) > 1:
                 i, j = rows[:, 1].astype(np.int64)-grid.y0, rows[:, 0].astype(np.int64)-grid.x0
+                inside = (i >= 0) & (i < grid.shape[0]) & (j >= 0) & (j < grid.shape[1])
+                rows, i, j = rows[inside], i[inside], j[inside]
                 stale = (rows[:, 4] > 0) & (grid.score[i, j] == 0) & (grid.latest[i, j] > rows[:, 6]+1.0)
                 if stale.any():
                     with worker.cache_lock:
