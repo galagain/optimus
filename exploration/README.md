@@ -181,31 +181,61 @@ sans vitesse d'avance comme un angle de braquage à l'arrêt : les roues tourner
 le robot ne bougerait jamais. Pour un robot marqué `"steering": "ackermann"`, les zones
 et la carte restent les mêmes ; le trajet et la conduite changent.
 
-**Trajet** (`car_planner.py`). Une recherche Hybrid A* sur la carte de coût : l'état est
-la pose de l'essieu arrière (x, y, cap), et depuis une pose le robot peut parcourir un
-arc de 0,5 m, en avant ou en arrière, tout droit ou braqué à fond d'un côté
-(`turn_radius_m`). Reculer coûte 2,5 fois plus cher qu'avancer et chaque changement de
-sens vaut 3 m : le robot ne recule que quand c'est la sortie. Le guide de la recherche
-est la distance de chaque cellule à l'objectif, obstacles compris (le Dijkstra natif,
-lancé depuis l'objectif) : elle suit donc le trajet de la grille là où une voiture
-passe, et ne cherche que là où il faut manœuvrer. Le corps du robot est vérifié comme
-ailleurs : un cercle autour de son milieu, `axle_to_centre_m` devant l'essieu.
+**Trajet** (`car_planner.py`, recherche dans `perception/native.cpp`, `car_route`). Une
+recherche Hybrid A* sur la carte de coût : l'état est la pose de l'essieu arrière (x, y,
+cap), et depuis une pose le robot peut parcourir un arc de 0,25 m, en avant ou en
+arrière, tout droit, à mi-braquage ou braqué à fond d'un côté (`turn_radius_m`). Reculer
+coûte 3,5 fois plus cher qu'avancer, chaque changement de sens vaut 3 m, et tourner le
+volant de la ligne droite au braquage à fond vaut 1 m : le robot ne recule que quand
+c'est la sortie, et un trajet ne zigzague pas pour rien. Le guide de la recherche est la
+distance de chaque cellule à l'objectif, obstacles compris (le Dijkstra natif, lancé
+depuis l'objectif) : elle suit donc le trajet de la grille là où une voiture passe, et ne
+cherche que là où il faut manœuvrer. Ce guide compte 1,3 fois (`GUIDE_WEIGHT`) : 2,7
+fois moins de poses essayées pour des trajets 0,7 % plus longs. Le corps du robot est
+vérifié comme ailleurs : ses cercles (`body_circles_m`) sur des cellules libres.
+
+Jusqu'au 3 déc. 2026 la recherche était en Python (environ 100 µs par pose, 1,8 s pour
+un trajet difficile du hall sur un portable) avec des arcs de 0,5 m, droits ou braqués à
+fond : les trajets alternaient les deux tous les 50 cm. En natif (2,6 µs par pose), 41
+trajets d'essai (allées de 1 m, cul-de-sac, slalom, carte réelle du hall) prennent 0,45 s
+au lieu de 7,5 s, le pire 85 ms au lieu de 1,8 s, et le volant bouge 2,5 fois moins le
+long d'un trajet.
 
 - Un trajet est gardé tant qu'il mène à l'objectif sur du terrain libre ; il n'est
   recalculé que si l'objectif bouge de plus d'un mètre, si un obstacle apparaît dessus
   ou si le robot s'en écarte. Sans cela le plan changerait à chaque seconde.
 - Un robot arrêté trop près d'un obstacle peut repartir : les cellules à moins de
   1,5 m de lui, seulement « trop proches » d'un obstacle, lui sont ouvertes à coût fort.
-- Aucune manœuvre trouvée (15 000 poses essayées au plus, environ 1 s sur un Orin) : la
-  zone est abandonnée, comme une zone qu'on n'arrive pas à approcher.
+- Aucune manœuvre trouvée (60 000 poses essayées au plus, 0,2 s sur un portable ; non
+  mesuré sur un Orin) : la zone est abandonnée, comme une zone qu'on n'arrive pas à
+  approcher.
 
 **Conduite** (`car.py`). Le trajet est une suite d'arcs, chacun avec son sens de
-marche. Le robot suit l'arc sur lequel il se trouve : la courbure de l'arc, corrigée
-par l'écart latéral de l'essieu arrière et par l'écart de cap. La commande est toujours
-(vitesse, vitesse × courbure), jamais une rotation à l'arrêt. Au bout d'une branche il
-s'arrête une demi-seconde, puis repart dans l'autre sens. Viser un point devant
-(poursuite pure) ne suffit pas ici : dans un demi-tour en trois temps les branches font
-un mètre, et c'est le cap au bout de chacune qui compte.
+marche. Le robot suit l'arc sur lequel il se trouve : la courbure du trajet lue un peu
+devant lui (10 cm plus 0,4 s de route, le temps que mettent la pose et la direction à
+suivre), corrigée par l'écart latéral de l'essieu arrière et par l'écart de cap. En
+roulant, la commande est (vitesse, vitesse × courbure). La vitesse regarde devant : elle
+baisse avant le virage le plus serré de la seconde à venir, et avant l'arrêt d'une
+branche. Au bout d'une branche le robot s'arrête une demi-seconde au moins, puis repart
+dans l'autre sens. Viser un point devant (poursuite pure) ne suffit pas ici : dans un
+demi-tour en trois temps les branches font un mètre, et c'est le cap au bout de chacune
+qui compte.
+
+Un robot dont le pilote braque à l'arrêt (`steer_at_rest`, le Patrol : son `hunter_base`
+modifié lit la vitesse de lacet d'une commande sans vitesse comme un angle de braquage)
+tourne ses roues pour la branche suivante pendant cet arrêt, et avant la première
+branche d'un trajet pris à l'arrêt : la commande est alors (0, angle), le temps de
+tourner à 0,5 rad/s (`REST_STEER_RATE`, la vitesse réelle de la direction du Hunter n'est
+pas mesurée). Avec une direction lente (0,4 rad/s), partir roues encore de l'autre côté
+écartait le robot simulé de 37 cm au pire sur 41 trajets ; roues mises à l'arrêt, 6 cm.
+
+Mesuré le 3 déc. 2026 sur un Patrol simulé (direction limitée à 0,6 rad/s, vitesse en
+retard de 0,25 s, pose vieille de 0,15 s et bruitée de 1 cm), 41 trajets, à 0,4 m/s :
+l'écart au trajet passe de 8,8 cm en moyenne des pires (15,5 au pire) à 1,6 cm (6,1), et
+la marge la plus faible entre le corps et un obstacle de −9,7 cm (le robot touchait) à
++3,5 cm ; à 0,8 m/s, 2,2 cm (7,8) et +3,4 cm. Avant, la courbure était moyennée sur un
+mètre pour adoucir des trajets en dents de scie, et le robot coupait chaque virage. Rien
+de cela n'est encore roulé sur le vrai robot.
 
 Les arrêts du § 3 valent aussi, avec deux différences :
 
@@ -223,6 +253,8 @@ Réglages, sur le robot dans `robots.json` :
 | `full_lock_radius_m` | `turn_radius_m` | le plus petit rayon que fait le châssis (1,31 m pour le Hunter 2.0) : la marge entre les deux sert aux corrections |
 | `axle_to_centre_m` | 0,325 | distance de l'essieu arrière au milieu du robot. La pose que reçoit l'exploration est celle du milieu : sur le Patrol, dont le `base_link` est sous l'essieu arrière, `base_to_centre_m` fait le décalage à l'entrée |
 | `reverse_speed_mps` | 0,25 | vitesse en marche arrière |
+| `steer_at_rest` | non | le pilote du châssis lit (0, angle) comme un angle de braquage à l'arrêt : les roues sont mises avant chaque branche. Demande `wheelbase_m` |
+| `wheelbase_m` | (aucun) | empattement (0,65 m pour le Hunter 2.0), pour passer d'une courbure à un angle de braquage |
 | `body_circles_m` | un cercle, au milieu | centres des cercles qui couvrent le corps, en mètres devant l'essieu arrière (Patrol : −0,02, 0,21, 0,44 et 0,67). Chaque pose d'un trajet doit avoir tous ses cercles sur des cellules libres |
 
 `body_radius_m` (gabarit du robot, 0,40 pour le Patrol) est le rayon de ces

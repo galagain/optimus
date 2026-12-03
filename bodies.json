@@ -7,6 +7,7 @@
     "turn_radius_m": 1.6,
     "full_lock_radius_m": 1.35,
     "axle_to_centre_m": 0.325,
+    "wheelbase_m": 0.65,
     "body_circles_m": [-0.02, 0.21, 0.44, 0.67],
     "body_radius_m": 0.40,
     "robot_radius_m": 0.65,

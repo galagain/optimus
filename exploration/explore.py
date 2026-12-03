@@ -127,7 +127,6 @@ ARRIVAL_SLACK_M = 0.15           # a robot sent to a point by hand is there with
                                  # tolerance plus this
 GOTO_RESUME_M = 1.0              # a robot that stopped short of that point sets off again
                                  # once the map opens a cell this much closer to it
-CAR_TURNAROUND_CYCLES = 5        # driving cycles stopped before setting off the other way
 CAR_STUCK_S = 6.0                # told to move for that long without moving: stuck
 CAR_STUCK_TRAVEL_M = 0.25        # "moving" means having covered this distance
 CAR_ACCELERATION_MPS2 = 0.5      # 0 to 0.4 m/s in 0.8 s: 1.5 jolted the Patrol (150 kg)
@@ -924,6 +923,7 @@ TEXT = dict(off='Lecture seule', paused='En pause', waiting='Attend la carte', m
             blocked='Obstacle devant — contourne', giveway='Laisse passer un objet mobile',
             stuck='Coincé — recule', done='Plus rien à explorer ici', nolidar='LiDAR muet — arrêt',
             nomaneuver='Aucune manœuvre possible — autre zone', turnaround='Change de sens',
+            steering='Braque avant de partir',
             offroute='Hors trajet — recalcule',
             nopose='Position perdue — arrêt', arrived='Zone atteinte',
             enclosed='Aucun passage — attend que la voie se dégage',
@@ -963,7 +963,6 @@ class Task:
         self.car = worker.config.get('steering') == 'ackermann'
         self.follower = None      # car: the route being followed (car.Follower)
         self.route_goal = None    # car: (x, y) that route leads to
-        self.pause = 0            # car: driving cycles left to stay stopped before the other gear
         self.anchor = None        # car: (robot time, x, y, direction) where it last made headway
         self.way_blocked_since = None   # wall time since a moving object stands in its way
         self.giveway_until = 0.0  # wall time until which it waits for a moving object
@@ -1471,13 +1470,23 @@ class Explorer:
         to_goal, _ = dijkstra(cost, goal_cell)
         car_map = CarMap(cost, to_goal, grid.cell, grid.x0, grid.y0)
         axle_x, axle_y = car.rear_axle(x, y, yaw, axle_to_centre)
+        # what the robot is doing as it is given the route: it carries on from that steering
+        moving = None
+        linear, angular = task.command
+        if linear != 0.0:
+            moving = (linear, angular / linear)
+        start_curvature = 0.0
+        if moving is not None:
+            start_curvature = moving[1]
         route = plan_route((axle_x, axle_y, yaw), goal, car_map, turn_radius, axle_to_centre,
-                           body_offsets_m=self.body_offsets(task))
+                           body_offsets_m=self.body_offsets(task), start_curvature=start_curvature)
         task.follower = None
         task.route_goal = None
         if route is None or len(route) < 2:
             return None
-        follower = car.Follower(route, full_lock_radius, axle_to_centre)
+        follower = car.Follower(route, full_lock_radius, axle_to_centre,
+                                wheelbase_m=settings.get('wheelbase_m'),
+                                steer_at_rest=settings.get('steer_at_rest', False), moving=moving)
         task.route_goal = goal
         task.follower = follower
         return follower
@@ -1939,9 +1948,6 @@ class Explorer:
         follower = task.follower
         if follower is None:
             return self.car_halt(task)             # the planner has not given a route yet
-        if task.pause > 0:
-            task.pause -= 1
-            return self.car_halt(task, 'turnaround')
         settings = task.worker.config
         reverse_speed = settings.get('reverse_speed_mps', CAR_REVERSE_SPEED_MPS)
         speed = settings.get('speed_mps', self.config['speed_mps'])
@@ -1952,8 +1958,18 @@ class Explorer:
         if state == 'arrived':
             return self.car_halt(task)
         if state == 'turnaround':
-            task.pause = CAR_TURNAROUND_CYCLES
-            return self.car_halt(task, 'turnaround')
+            # Stopped before a leg. The follower counts the wait; for a driver that steers
+            # at rest (`steer_at_rest`), `angular` is the steering angle of the leg to come:
+            # the wheels turn now, not over the first half metre of the leg.
+            status = 'turnaround'
+            if follower.reached == 0:
+                status = 'steering'              # before the first leg: no gear to change
+            if angular == 0.0:
+                return self.car_halt(task, status)
+            with task.lock:
+                task.driver_status = status
+            task.anchor = None
+            return self.send(task, 0.0, angular)
         direction = FORWARD
         if linear < 0:
             direction = REVERSE

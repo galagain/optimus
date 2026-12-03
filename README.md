@@ -138,7 +138,7 @@ Par robot, l'essentiel :
 | `robot_radius_m`, `body_radius_m`, `safety_m`, `width_m` | taille du robot pour la carte : cercle autour de lui, cercles d'un robot voiture, distance gardée aux obstacles au-delà, largeur (couloir des contrôles en direct). À défaut, ceux de `exploration` |
 | `max_step_m`, `height_m`, `max_slope_deg` | ce que le robot franchit (il roule ou marche sur ce qui est plus bas), ce sous quoi il passe (ce qui pend plus haut), la pente qu'il monte. Voir « Gabarits » ci-dessous |
 | `speed_mps` | vitesse de ce robot en exploration (à défaut, celle de `exploration`) |
-| `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
+| `steering`, `turn_radius_m`, `full_lock_radius_m`, `axle_to_centre_m`, `reverse_speed_mps`, `body_circles_m`, `steer_at_rest`, `wheelbase_m` | robot voiture : voir [exploration/README.md](exploration/README.md), § 4 |
 | `camera` | active la caméra à la demande. Robot Zenoh : `true` (Scout et Husky dans Isaac Sim). Robot ROS : `{"image_topic", "info_topic", "lidar_calibration", "image_delay_s"}` (le Patrol, voir [sources/README.md](sources/README.md)) |
 | `scan_age_max_s` | sur une machine qui ne suit plus, un scan qui a attendu plus longtemps que cela (0,5 s) cède sa place au suivant : le robot roule sur ce que son lidar voit maintenant. `null` : tous les scans sont traités, quel que soit leur retard |
 | `voxel_m`, `map_points_max` | finesse de la carte conservée (5 cm) ; plafond des points envoyés à la page (aucun par défaut) |

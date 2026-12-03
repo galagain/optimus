@@ -72,6 +72,11 @@ LIB.local_columns.restype = ctypes.c_size_t
 
 LIB.grid_edt.argtypes = [UINT8, ctypes.c_int, ctypes.c_int, FLOAT]
 LIB.grid_edt.restype = None
+LIB.car_route.argtypes = [FLOAT, FLOAT, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                          ctypes.c_int, DOUBLE, DOUBLE, DOUBLE, ctypes.c_int, DOUBLE, FLOAT,
+                          ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+LIB.car_route.restype = ctypes.c_int
+CAR_ROUTE_POSES_MOST = 4096     # poses of one route at most (1 km of arcs of 0.25 m)
 
 
 def edt(mask):
@@ -96,6 +101,29 @@ def dijkstra(cost, start):
     parent = np.empty(cost.shape, dtype=np.int32)
     LIB.grid_dijkstra(cost, height, width, int(start[0])*width+int(start[1]), dist, parent)
     return dist, parent
+
+
+def car_route(cost, to_goal, cell, x0, y0, start, goal, offsets, settings):
+    """Hybrid A* search of exploration/car_planner.py (native.cpp, car_route).
+
+    cost, to_goal: 2D float32 arrays, row = y; x0, y0: index of their first cell.
+    start: (x, y, yaw, curvature being steered) of the rear axle; goal: (x, y, tolerance).
+    offsets: centres of the body's circles ahead of the rear axle; settings: the values of
+    CarSettings (native.cpp), in order.
+    Returns (poses [(x, y, yaw, gear), ...] or None without a route, poses expanded)."""
+    cost = np.ascontiguousarray(cost, dtype=np.float32)
+    to_goal = np.ascontiguousarray(to_goal, dtype=np.float32)
+    offsets = np.ascontiguousarray(offsets, dtype=np.float64)
+    route = np.empty((CAR_ROUTE_POSES_MOST, 4), dtype=np.float32)
+    expanded = ctypes.c_int(0)
+    count = LIB.car_route(cost, to_goal, cost.shape[0], cost.shape[1], float(cell), int(x0), int(y0),
+                          np.array(start, dtype=np.float64), np.array(goal, dtype=np.float64),
+                          offsets, len(offsets), np.array(settings, dtype=np.float64), route,
+                          len(route), ctypes.byref(expanded))
+    if count == 0:
+        return None, expanded.value
+    poses = [(float(x), float(y), float(yaw), int(gear)) for x, y, yaw, gear in route[:count]]
+    return poses, expanded.value
 
 
 def angular_kernel(points, order, starts, sine):

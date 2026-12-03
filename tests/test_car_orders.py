@@ -23,11 +23,15 @@ class CarStand:
         self.config = dict(id=name, steering='ackermann', turn_radius_m=TURN_RADIUS_M,
                            axle_to_centre_m=AXLE_TO_CENTRE_M)
         self.source = self
+        self.sent = []               # commands received: (linear, angular)
         self.clock = 0.0
         self.pose = (x, y, 0.0, yaw)
 
     def latest_pose(self):
         return (*self.pose, self.clock, 0.0)
+
+    def command(self, linear, angular):
+        self.sent.append((linear, angular))
 
 
 class OrderTests(unittest.TestCase):
@@ -104,6 +108,26 @@ class OrderTests(unittest.TestCase):
         self.assertLess(self.distance_to_point(x, y), ROUTE_TOLERANCE_M + 2 * CELL)
         state = self.plan()
         self.assertEqual((state['status'], state['path']), ('reached', []))
+
+    def first_command(self, **settings):
+        """What the robot is sent first for a route that starts by a turn, from rest."""
+        self.robot.config.update(settings)
+        self.fleet.goto('patrol', 0.0, 6.0)                         # on its left: a turn at once
+        self.plan()
+        self.fleet.drive_car(self.task, self.robot.latest_pose(), b'', CONTROL_PERIOD_S)
+        return self.robot.sent[-1] if self.robot.sent else None
+
+    def test_a_robot_that_steers_at_rest_gets_its_wheels_set_before_it_moves(self):
+        linear, angular = self.first_command(wheelbase_m=0.65, steer_at_rest=True)
+        self.assertEqual(linear, 0.0)
+        self.assertGreater(angular, 0.15)                           # a steering angle, to the left
+        self.assertLessEqual(angular, math.atan(0.65 / TURN_RADIUS_M) + 1e-6)
+        self.assertEqual(self.task.public()['status'], 'steering')
+
+    def test_another_car_is_never_sent_a_turn_at_rest(self):
+        linear, angular = self.first_command()
+        self.assertGreater(linear, 0.0)
+        self.assertGreater(angular, 0.0)
 
     def test_another_point_or_a_release_starts_on_a_new_route(self):
         self.fleet.goto('patrol', *POINT)

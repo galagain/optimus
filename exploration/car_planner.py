@@ -4,7 +4,7 @@ The explorer's own search (Dijkstra over the grid, native.cpp) gives the shortes
 a robot that turns on the spot. The Patrol (AgileX Hunter 2.0, Ackermann steering) cannot:
 the centre of its rear axle moves along arcs of radius `turn_radius_m` at least. This
 search keeps the heading in the state. From a pose (x, y, heading) the robot may drive one
-short arc, forward or backward, straight or at full lock to either side.
+short arc, forward or backward, straight, at full lock or half-way to it, to either side.
 
 The grid search stays the guide: the distance of every cell to the goal, obstacles
 included, is the heuristic. The car search therefore follows the grid path where the car
@@ -15,19 +15,39 @@ for. The body is a row of circles along the robot's axis, `body_offsets_m` ahead
 axle: a pose is allowed when the centre of every circle is on a cell with a cost (cost 0 =
 closer to an obstacle than a circle's radius plus the safety distance, or unknown). One
 circle around the middle is the explorer's own model; a long robot covered that way needs
-0.9 m to each side (the Patrol), and cannot enter an aisle it would fit in. Three smaller
+0.9 m to each side (the Patrol), and cannot enter an aisle it would fit in. Smaller
 circles follow its shape.
+
+The search itself is native (perception/native.cpp, car_route), since 3 Dec 2026. In Python
+it expanded a pose in about 100 µs and a hard route of the hall took 1.8 s on a laptop;
+natively 2.6 µs. That speed is spent on routes a car can follow as they are: arcs of 0.25 m
+instead of 0.5 m, five curvatures instead of three, and a cost on every change of steering.
+41 trial routes (aisles of 1 m, a dead end, a slalom, the real map of the hall): 0.45 s
+instead of 7.5 s, the worst 85 ms instead of 1.8 s. The routes of before alternated
+straight lines and full lock every half metre; the follower had to average them, and cut
+the corners by 9 cm on average, 15 at worst (simulated Patrol); with these routes and
+car.py's follower, 1.6 and 6 cm.
 """
-import heapq
 import math
 
-STEP_M = 0.5                 # length of one arc; longer than the diagonal of a 0.25 m cell
-CHECKS_PER_STEP = 2          # poses checked along one arc (every 0.25 m)
-HEADING_BINS = 32            # headings that count as the same pose: 11.25 degrees apart
-REVERSE_COST = 2.5           # a metre backwards costs as much as this many metres forwards
+from perception.native_backend import car_route
+
+STEP_M = 0.25                # length of one arc
+CHECKS_PER_STEP = 2          # poses checked along one arc (every 0.125 m: the Patrol's cell)
+HEADING_BINS = 64            # headings that count as the same pose: 5.6 degrees apart
+CURVATURES_PER_SIDE = 2      # steering positions on each side of straight: half and full lock
+REVERSE_COST = 3.5           # a metre backwards costs as much as this many metres forwards
+                             # (at 2.5 the robot backed up 4.5 m to a goal 5 m behind it on
+                             # open ground instead of driving a loop; the lidar sees nothing
+                             # within 0.8 m of the rear bumper)
 TURN_COST = 1.15             # a metre at full lock costs this many straight ones
 GEAR_CHANGE_COST_M = 3.0     # stopping to change direction is worth this many metres
-MAX_EXPANSIONS = 15000       # poses expanded before the search gives up (about 1 s on an Orin)
+STEER_COST_M = 1.0           # turning the wheels from straight to full lock on the move is
+                             # worth this many metres: a route does not wiggle for nothing
+GUIDE_WEIGHT = 1.3           # the distance left counts this much more than the distance done:
+                             # 2.7 times fewer poses expanded for routes 0.7 % longer; at
+                             # 1.0, 3 hard routes of 41 were not found within MAX_EXPANSIONS
+MAX_EXPANSIONS = 60000       # poses expanded before the search gives up (0.2 s on a laptop)
 FORWARD = 1
 REVERSE = -1
 
@@ -97,141 +117,28 @@ def body_cost(car_map, x, y, yaw, body_offsets_m):
     return highest
 
 
-class Node:
-    """One pose reached by the search."""
-
-    def __init__(self, x, y, yaw, gear, travelled, parent):
-        self.x = x
-        self.y = y
-        self.yaw = yaw
-        self.gear = gear              # FORWARD or REVERSE: how this pose was reached
-        self.travelled = travelled    # cost from the start, in weighted metres
-        self.parent = parent          # key of the pose before, None at the start
-
-
-class RouteSearch:
-    """One search from a pose to a goal. `plan_route` below is the way in."""
-
-    def __init__(self, car_map, goal, turn_radius_m, axle_to_centre_m, goal_tolerance_m,
-                 body_offsets_m):
-        self.map = car_map
-        self.goal = goal
-        self.max_curvature = 1.0 / turn_radius_m
-        self.axle_to_centre_m = axle_to_centre_m
-        self.goal_tolerance_m = goal_tolerance_m
-        self.body_offsets_m = body_offsets_m
-        self.nodes = {}
-        self.closed = set()
-        self.heap = []
-        self.pushed = 0
-
-    def centre(self, x, y, yaw):
-        """Middle of the robot for a pose of its rear axle."""
-        centre_x = x + self.axle_to_centre_m * math.cos(yaw)
-        centre_y = y + self.axle_to_centre_m * math.sin(yaw)
-        return centre_x, centre_y
-
-    def key(self, x, y, yaw):
-        row, column = self.map.index(x, y)
-        turn = yaw % (2 * math.pi)
-        heading_bin = int(turn / (2 * math.pi) * HEADING_BINS) % HEADING_BINS
-        return row, column, heading_bin
-
-    def reached(self, node):
-        centre_x, centre_y = self.centre(node.x, node.y, node.yaw)
-        gap = math.hypot(centre_x - self.goal[0], centre_y - self.goal[1])
-        return gap <= self.goal_tolerance_m
-
-    def arc_cost(self, node, curvature, gear):
-        """Mean cell cost along one arc from `node`, or None when the arc is not allowed."""
-        total = 0.0
-        for check in range(1, CHECKS_PER_STEP + 1):
-            distance = gear * STEP_M * check / CHECKS_PER_STEP
-            x, y, yaw = arc_end(node.x, node.y, node.yaw, curvature, distance)
-            cell_cost = body_cost(self.map, x, y, yaw, self.body_offsets_m)
-            if cell_cost is None:
-                return None
-            total += cell_cost
-        return total / CHECKS_PER_STEP
-
-    def step_cost(self, node, curvature, gear, cell_cost):
-        """Cost of one arc, in weighted metres."""
-        cost = STEP_M * cell_cost
-        if gear == REVERSE:
-            cost *= REVERSE_COST
-        if curvature != 0.0:
-            cost *= TURN_COST
-        if node.gear != 0 and node.gear != gear:
-            cost += GEAR_CHANGE_COST_M
-        return cost
-
-    def push(self, key, node):
-        centre_x, centre_y = self.centre(node.x, node.y, node.yaw)
-        remaining = self.map.metres_to_goal(centre_x, centre_y)
-        if math.isinf(remaining):
-            return
-        self.nodes[key] = node
-        self.pushed += 1
-        # `pushed` breaks ties: the heap never has to compare two keys
-        heapq.heappush(self.heap, (node.travelled + remaining, self.pushed, key))
-
-    def expand(self, key, node):
-        for gear in (FORWARD, REVERSE):
-            for curvature in (0.0, self.max_curvature, -self.max_curvature):
-                cell_cost = self.arc_cost(node, curvature, gear)
-                if cell_cost is None:
-                    continue
-                x, y, yaw = arc_end(node.x, node.y, node.yaw, curvature, gear * STEP_M)
-                child_key = self.key(x, y, yaw)
-                if child_key in self.closed:
-                    continue
-                travelled = node.travelled + self.step_cost(node, curvature, gear, cell_cost)
-                known = self.nodes.get(child_key)
-                if known is not None and known.travelled <= travelled:
-                    continue
-                self.push(child_key, Node(x, y, yaw, gear, travelled, key))
-
-    def route_to(self, key):
-        """Poses from the start to `key`: [(x, y, yaw, gear), ...]."""
-        poses = []
-        while key is not None:
-            node = self.nodes[key]
-            poses.append((node.x, node.y, node.yaw, node.gear))
-            key = node.parent
-        poses.reverse()
-        return poses
-
-    def run(self, start):
-        start_x, start_y, start_yaw = start
-        start_key = self.key(start_x, start_y, start_yaw)
-        self.push(start_key, Node(start_x, start_y, start_yaw, 0, 0.0, None))
-        expansions = 0
-        while self.heap and expansions < MAX_EXPANSIONS:
-            _, _, key = heapq.heappop(self.heap)
-            if key in self.closed:
-                continue
-            self.closed.add(key)
-            node = self.nodes[key]
-            if self.reached(node):
-                return self.route_to(key)
-            self.expand(key, node)
-            expansions += 1
-        return None
-
-
 def plan_route(start, goal, car_map, turn_radius_m, axle_to_centre_m, goal_tolerance_m=0.5,
-               body_offsets_m=None):
+               body_offsets_m=None, start_curvature=0.0, report=None):
     """A drivable way from `start` to `goal`, or None when the search finds none.
 
     start: (x, y, yaw) of the centre of the rear axle. goal: (x, y) that the middle of the
     robot must come within `goal_tolerance_m` of, with any heading.
     body_offsets_m: where the circles that cover the body are centred, in metres ahead of
     the rear axle; by default one circle, at the middle of the robot.
+    start_curvature: what the robot is steering as it is asked (1/m, left > 0), 0 at rest:
+    the route starts from it instead of jerking the wheels.
+    report: a dict that receives 'expanded', the number of poses the search expanded.
     Returns [(x, y, yaw, gear), ...], rear axle poses every STEP_M metres from the start;
     gear is FORWARD or REVERSE, the way the pose is reached (0 for the start itself).
     """
     if body_offsets_m is None:
         body_offsets_m = (axle_to_centre_m,)
-    search = RouteSearch(car_map, goal, turn_radius_m, axle_to_centre_m, goal_tolerance_m,
-                         body_offsets_m)
-    return search.run(start)
+    settings = (STEP_M, CHECKS_PER_STEP, HEADING_BINS, CURVATURES_PER_SIDE, 1.0 / turn_radius_m,
+                axle_to_centre_m, REVERSE_COST, TURN_COST, GEAR_CHANGE_COST_M, STEER_COST_M,
+                MAX_EXPANSIONS, GUIDE_WEIGHT)
+    route, expanded = car_route(car_map.cost, car_map.to_goal, car_map.cell, car_map.x0, car_map.y0,
+                                (start[0], start[1], start[2], start_curvature),
+                                (goal[0], goal[1], goal_tolerance_m), body_offsets_m, settings)
+    if report is not None:
+        report['expanded'] = expanded
+    return route

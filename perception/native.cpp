@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <queue>
 #include <unordered_map>
@@ -1315,4 +1316,184 @@ extern "C" void elevation_clear(void* handle, const int32_t* cells, size_t count
         for (int k = 0; k < kSlices; ++k) found->second.slice_stay[k] = 0;
         found->second.stamp = stamp;
     }
+}
+
+// ---- Routes of a car-like robot (exploration/car_planner.py) ------------------------------
+// Hybrid A* over the explorer's cost map: the state is a pose of the centre of the rear axle
+// (x, y, heading), the moves are short arcs, forward or backward, straight or steered. In
+// Python the same search took about 100 µs a pose (1.8 s for a hard route on a laptop); here
+// 2.6 µs, which pays for arcs half as long, five curvatures instead of three and a cost on
+// steering changes: routes that a car can follow as they are (3 Dec 2026).
+
+namespace {
+
+struct CarSettings {
+    double step_m;            // length of one arc
+    int checks;               // poses checked along one arc
+    int bins;                 // headings that count as the same pose
+    int side_levels;          // curvatures on each side of straight (1: straight and full lock only)
+    double max_curvature;     // 1 / turning radius
+    double axle_to_centre;    // from the rear axle to the middle of the robot
+    double reverse_cost;      // a metre backwards costs this many metres forwards
+    double turn_cost;         // a metre at full lock costs this many straight ones
+    double gear_cost_m;       // a change of direction is worth this many metres
+    double steer_cost_m;      // turning the wheels from straight to full lock is worth this many metres
+    int max_expansions;       // poses expanded before the search gives up
+    double weight;            // > 1: what is left counts more than what is done (faster, a little longer)
+};
+
+struct CarNode {
+    double x, y, yaw;
+    float travelled;          // cost from the start, in weighted metres
+    int32_t parent;
+    int8_t gear, level;       // how the pose was reached: 1 / -1 (0 at the start), curvature level
+    bool closed;
+};
+
+struct CarGrid {
+    const float* cost;
+    const float* to_goal;
+    int height, width;
+    double cell;
+    int x0, y0;
+    bool index(double x, double y, int& row, int& column) const {
+        row = int(std::floor(y/cell))-y0;
+        column = int(std::floor(x/cell))-x0;
+        return row >= 0 && row < height && column >= 0 && column < width;
+    }
+};
+
+void car_arc_end(double& x, double& y, double& yaw, double curvature, double distance) {
+    if (std::fabs(curvature) < 1e-9) {
+        x += distance*std::cos(yaw);
+        y += distance*std::sin(yaw);
+        return;
+    }
+    double turned = yaw+distance*curvature;
+    x += (std::sin(turned)-std::sin(yaw))/curvature;
+    y -= (std::cos(turned)-std::cos(yaw))/curvature;
+    yaw = turned;
+}
+
+// Highest cost under the centres of the body's circles; 0 when one is on a cell without a cost.
+float car_body_cost(const CarGrid& grid, double x, double y, double yaw, const double* offsets, int circles) {
+    double c = std::cos(yaw), s = std::sin(yaw);
+    float highest = 0;
+    for (int k = 0; k < circles; ++k) {
+        int row, column;
+        if (!grid.index(x+offsets[k]*c, y+offsets[k]*s, row, column)) return 0;
+        float value = grid.cost[size_t(row)*grid.width+column];
+        if (!(value > 0)) return 0;
+        highest = std::max(highest, value);
+    }
+    return highest;
+}
+
+// Poses that count as the same one: same square of `key_cell`, same heading bin (256 at most).
+// The square is half an arc wide whatever the cell of the map: every arc leaves it, and a
+// map of 0.25 m cells is searched as finely as one of 0.125 m.
+uint64_t car_pose_key(double x, double y, double yaw, double key_cell, int bins) {
+    const double two_pi = 6.283185307179586;
+    double turn = std::fmod(yaw, two_pi);
+    if (turn < 0) turn += two_pi;
+    uint64_t bin = uint64_t(turn/two_pi*bins) % bins;
+    uint64_t kx = uint64_t(int64_t(std::floor(x/key_cell))) & 0xffffff;
+    uint64_t ky = uint64_t(int64_t(std::floor(y/key_cell))) & 0xffffff;
+    return (((ky << 24) | kx) << 8) | bin;
+}
+
+}  // namespace
+
+// cost, to_goal: [height x width], row = y; `to_goal` is grid_dijkstra's distance from the goal,
+// in cells. start: x, y, yaw of the rear axle and the curvature being steered. goal: x, y,
+// tolerance (the middle of the robot must come that close). values: CarSettings, in order.
+// route: rows of (x, y, yaw, gear). Returns the number of poses, 0 without a route;
+// *expanded: poses expanded.
+extern "C" int car_route(const float* cost, const float* to_goal, int height, int width, double cell,
+                         int x0, int y0, const double* start, const double* goal,
+                         const double* offsets, int circles, const double* values,
+                         float* route, int capacity, int* expanded) {
+    CarSettings set{values[0], int(values[1]), int(values[2]), int(values[3]), values[4], values[5],
+                    values[6], values[7], values[8], values[9], int(values[10]), values[11]};
+    CarGrid grid{cost, to_goal, height, width, cell, x0, y0};
+    std::vector<CarNode> nodes;
+    std::unordered_map<uint64_t, int32_t> best;       // pose key → its cheapest node so far
+    typedef std::pair<float, int32_t> Entry;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
+    const float inf = std::numeric_limits<float>::infinity();
+    auto remaining = [&](double x, double y, double yaw) -> float {
+        int row, column;
+        if (!grid.index(x+set.axle_to_centre*std::cos(yaw), y+set.axle_to_centre*std::sin(yaw), row, column)) return inf;
+        return grid.to_goal[size_t(row)*width+column]*float(cell);
+    };
+    *expanded = 0;
+    int level = int(std::lround(start[3]/set.max_curvature*set.side_levels));
+    level = std::max(-set.side_levels, std::min(set.side_levels, level));
+    int row, column;
+    if (!grid.index(start[0], start[1], row, column)) return 0;
+    float left = remaining(start[0], start[1], start[2]);
+    if (!std::isfinite(left)) return 0;
+    nodes.push_back(CarNode{start[0], start[1], start[2], 0, -1, 0, int8_t(level), false});
+    const double key_cell = set.step_m/2;
+    best[car_pose_key(start[0], start[1], start[2], key_cell, set.bins)] = 0;
+    heap.push({left, 0});
+    int32_t found = -1;
+    while (!heap.empty() && *expanded < set.max_expansions) {
+        int32_t index = heap.top().second;
+        heap.pop();
+        if (nodes[index].closed) continue;
+        nodes[index].closed = true;
+        const CarNode node = nodes[index];
+        double centre_x = node.x+set.axle_to_centre*std::cos(node.yaw);
+        double centre_y = node.y+set.axle_to_centre*std::sin(node.yaw);
+        if (std::hypot(centre_x-goal[0], centre_y-goal[1]) <= goal[2]) { found = index; break; }
+        ++*expanded;
+        for (int gear = 1; gear >= -1; gear -= 2) {
+            bool same_gear = node.gear == gear || node.gear == 0;
+            for (int next = -set.side_levels; next <= set.side_levels; ++next) {
+                double curvature = set.max_curvature*next/set.side_levels;
+                double x = node.x, y = node.y, yaw = node.yaw;
+                float total = 0;
+                bool allowed = true;
+                for (int check = 1; check <= set.checks && allowed; ++check) {
+                    x = node.x, y = node.y, yaw = node.yaw;
+                    car_arc_end(x, y, yaw, curvature, gear*set.step_m*check/set.checks);
+                    float value = car_body_cost(grid, x, y, yaw, offsets, circles);
+                    allowed = value > 0;
+                    total += value;
+                }
+                if (!allowed || !grid.index(x, y, row, column)) continue;
+                double step = set.step_m*total/set.checks;
+                if (gear < 0) step *= set.reverse_cost;
+                step *= 1+(set.turn_cost-1)*std::abs(next)/set.side_levels;
+                // stopped to change gear, the wheels are set anew: only steering on the move costs
+                if (same_gear) step += set.steer_cost_m*std::abs(next-node.level)/set.side_levels;
+                else step += set.gear_cost_m;
+                float travelled = node.travelled+float(step);
+                uint64_t key = car_pose_key(x, y, yaw, key_cell, set.bins);
+                auto known = best.find(key);
+                if (known != best.end()) {
+                    const CarNode& other = nodes[known->second];
+                    if (other.closed || other.travelled <= travelled) continue;
+                }
+                left = remaining(x, y, yaw);
+                if (!std::isfinite(left)) continue;
+                int32_t id = int32_t(nodes.size());
+                nodes.push_back(CarNode{x, y, yaw, travelled, index, int8_t(gear), int8_t(next), false});
+                best[key] = id;
+                heap.push({travelled+float(set.weight)*left, id});
+            }
+        }
+    }
+    if (found < 0) return 0;
+    std::vector<int32_t> chain;
+    for (int32_t index = found; index >= 0; index = nodes[index].parent) chain.push_back(index);
+    int count = int(chain.size());
+    if (count > capacity) return 0;
+    for (int k = 0; k < count; ++k) {
+        const CarNode& node = nodes[chain[count-1-k]];
+        float* out = route+4*k;
+        out[0] = float(node.x), out[1] = float(node.y), out[2] = float(node.yaw), out[3] = node.gear;
+    }
+    return count;
 }
