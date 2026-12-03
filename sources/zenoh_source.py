@@ -14,6 +14,12 @@ The bridge forwards the ROS 2 CDR payloads unchanged, so the few message types
 needed here (PointCloud2, TFMessage, Odometry) are decoded directly, without a
 local ROS installation. Each robot owns its transform buffer: several robots may
 reuse the same frame names (odom, base_link) without mixing their poses.
+
+Two robots of the same name on one network (a simulated Scout and the real one, their
+routers linked: both publish scout/tf, scout/odom and tf_static) are told apart by
+their clock: the simulator stamps its messages with the time since it started, the
+real robot with the date. A transform is only ever used with scans of its own clock
+(TransformBuffer, wall_clock).
 """
 from bisect import bisect_right
 import json
@@ -26,6 +32,9 @@ from perception.camera import Camera, decode_image, decode_info
 from sources.base import Scan, TransformUnavailable
 
 FLOAT32 = 7
+# A clock that started with its simulation stays below this for 31 years; one set to the
+# date has been past it since 2001.
+SIMULATED_BEFORE_S = 1e9
 CAMERA_CHECK_PERIOD_S = 2.0   # how often the demand for the camera's images is looked at
 
 
@@ -128,28 +137,51 @@ def rotation_matrix(q):
         [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
 
 
+def wall_clock(stamp):
+    """True for a time read on a clock set to the date, False for one of a simulation
+    (seconds since it started)."""
+    return stamp >= SIMULATED_BEFORE_S
+
+
+class Tree:
+    """The transforms of one clock."""
+
+    def __init__(self):
+        self.static = {}    # child -> (parent, translation, quaternion)
+        self.dynamic = {}   # child -> [parent, stamps, translations, quaternions]
+
+
 class TransformBuffer:
-    """Stamped transform tree with interpolation at the scan timestamp."""
+    """Stamped transform tree with interpolation at the scan timestamp.
+
+    One tree per clock (wall_clock): the transforms stamped by a simulator and those
+    stamped by a real robot never meet, even under the same frame names on the same
+    keys. Mixed, the newest date hid every simulated pose ("pose trop ancienne"), and
+    the static transform that arrived last (the height of a lidar, where the odometry
+    starts) moved the other robot's cloud. A static transform without a stamp (0)
+    belongs to both."""
 
     def __init__(self, keep_seconds=60.0):
         self.keep = keep_seconds
         self.lock = threading.Lock()
-        self.static = {}    # child -> (parent, translation, quaternion)
-        self.dynamic = {}   # child -> [parent, stamps, translations, quaternions]
+        self.trees = {False: Tree(), True: Tree()}      # by wall_clock(stamp)
 
     def clear_dynamic(self):
         with self.lock:
-            self.dynamic.clear()
+            for tree in self.trees.values():
+                tree.dynamic.clear()
 
     def add(self, stamp, parent, child, translation, quaternion, static=False):
         parent, child = parent.lstrip('/'), child.lstrip('/')
         with self.lock:
             if static:
-                self.static[child] = (parent, translation, quaternion)
+                for tree in self.trees.values() if stamp == 0 else [self.trees[wall_clock(stamp)]]:
+                    tree.static[child] = (parent, translation, quaternion)
                 return
-            entry = self.dynamic.get(child)
+            dynamic = self.trees[wall_clock(stamp)].dynamic
+            entry = dynamic.get(child)
             if entry is None or entry[0] != parent:
-                entry = self.dynamic[child] = [parent, [], [], []]
+                entry = dynamic[child] = [parent, [], [], []]
             stamps = entry[1]
             if stamps and stamp <= stamps[-1]:
                 return  # duplicate or out-of-order sample
@@ -160,16 +192,23 @@ class TransformBuffer:
                 cut = bisect_right(stamps, stamp-self.keep)
                 del stamps[:cut], entry[2][:cut], entry[3][:cut]
 
-    def latest(self, child):
-        """Stamp of the newest pose of `child`, None if it has none."""
+    def latest(self, child, wall=None):
+        """Stamp of the newest pose of `child` on the clock `wall` (wall_clock), None if
+        it has none. Without `wall` (no scan yet says which clock is the robot's): on
+        the only clock that has a pose of it, None when both have."""
         with self.lock:
-            entry = self.dynamic.get(child.lstrip('/'))
-            return entry[1][-1] if entry and entry[1] else None
+            found = []
+            for tree in self.trees.values() if wall is None else [self.trees[wall]]:
+                entry = tree.dynamic.get(child.lstrip('/'))
+                if entry and entry[1]:
+                    found.append(entry[1][-1])
+            return found[0] if len(found) == 1 else None
 
     def edge(self, child, stamp):
         """(parent, R, t) mapping child coordinates into its parent, or None at a root."""
-        if child in self.dynamic:
-            parent, stamps, translations, quaternions = self.dynamic[child]
+        tree = self.trees[wall_clock(stamp)]
+        if child in tree.dynamic:
+            parent, stamps, translations, quaternions = tree.dynamic[child]
             if not stamps or stamp > stamps[-1]:
                 raise TransformUnavailable(f'{parent} → {child} : pose attendue à t={stamp:.3f}')
             if stamp < stamps[0]:
@@ -186,8 +225,8 @@ class TransformBuffer:
             quaternion = first*(1-weight)+second*weight
             translation = translations[low]*(1-weight)+translations[high]*weight
             return parent, rotation_matrix(quaternion), translation
-        if child in self.static:
-            parent, translation, quaternion = self.static[child]
+        if child in tree.static:
+            parent, translation, quaternion = tree.static[child]
             return parent, rotation_matrix(quaternion), translation
         return None
 
@@ -223,11 +262,12 @@ class ZenohCamera:
     calibration only while somebody watches (`camera.wanted()`), or always with `keep`.
     The images are decoded here; perception/camera.py does the rest."""
 
-    def __init__(self, session, image_key, info_key, camera, keep=False):
+    def __init__(self, session, image_key, info_key, camera, keep=False, accept=None):
         self.session = session
         self.keys = (image_key, info_key)
         self.camera = camera
         self.keep = keep
+        self.accept = accept        # accept(stamp): False for an image of another robot under the same key
         self.subscribers = []
         self.running = True
         if keep:
@@ -261,7 +301,7 @@ class ZenohCamera:
             decoded = decode_image(Cdr, sample.payload.to_bytes())
         except Exception:
             return
-        if decoded:
+        if decoded and (self.accept is None or self.accept(decoded[0])):
             self.camera.on_image(*decoded)
 
     def on_info(self, sample):
@@ -285,6 +325,7 @@ class ZenohSource:
         self.pose_wall = None
         self.buffer = TransformBuffer()
         self.last_stamp = None
+        self.wall = None            # the clock of its scans (wall_clock), None before the first
         settings = zenoh.Config()
         settings.insert_json5('mode', '"client"')
         # One router, or several to try: on a network whose routers are linked, any
@@ -316,7 +357,7 @@ class ZenohSource:
             image_key = key(config.get('camera_topic', 'rgb'))
             info_key = key(config.get('camera_info_topic', 'camera_info'))
             keep = bool(config.get('camera_keep', False))
-            self.camera_link = ZenohCamera(self.session, image_key, info_key, self.camera, keep)
+            self.camera_link = ZenohCamera(self.session, image_key, info_key, self.camera, keep, self.own_clock)
         self.command_key = key(topic) if topic else None
         self.publisher = self.session.declare_publisher(self.command_key) if topic else None
         self.can_command = self.publisher is not None
@@ -345,12 +386,19 @@ class ZenohSource:
             self.buffer.clear_dynamic()
             self.worker.restart()
         self.last_stamp = stamp
+        self.wall = wall_clock(stamp)
         self.worker.receive(Scan(stamp, stamp, frame, points, count))
+
+    def own_clock(self, stamp):
+        """False for a time read on another clock than the scans': it comes from another
+        robot that publishes under the same key."""
+        return self.wall is None or wall_clock(stamp) == self.wall
 
     def transforms(self, data):
         for sample in decode_transforms(data):
             self.buffer.add(*sample)
-        self.pose_wall = time.monotonic()
+            if self.own_clock(sample[0]):       # another robot's poses do not keep this one's fresh
+                self.pose_wall = time.monotonic()
 
     def static_transforms(self, data):
         for sample in decode_transforms(data):
@@ -358,13 +406,15 @@ class ZenohSource:
 
     def odometry(self, data):
         # Same pose as the odom → base TF; keeps the stream usable without /tf.
-        self.buffer.add(*decode_odometry(data))
-        self.pose_wall = time.monotonic()
+        sample = decode_odometry(data)
+        self.buffer.add(*sample)
+        if self.own_clock(sample[0]):
+            self.pose_wall = time.monotonic()
 
     def latest_pose(self):
         """(x, y, z, yaw, stamp, seconds since it arrived) of the base in the common
         frame, from the newest odometry; None before the first one."""
-        stamp = self.buffer.latest(self.config['base_frame'])
+        stamp = self.buffer.latest(self.config['base_frame'], self.wall)
         if stamp is None or self.pose_wall is None:
             return None
         try:

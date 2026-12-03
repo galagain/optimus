@@ -74,8 +74,22 @@ d'administration de l'un, liste l'autre parmi ses sessions) : une commande publi
 sur `scout/cmd_vel` pour le robot simulé arrive aussi au robot physique, qui roulerait
 dans le hall sur un trajet calculé pour la simulation. Remettre `cmd_vel_topic` et
 `explore` seulement quand les deux routeurs sont séparés, ou quand le Scout simulé a
-changé d'espace de noms. Reliés, les deux Scout publient aussi le même lien
-`scout/odom → scout/base_link` : la pose de l'un peut sauter vers celle de l'autre.
+changé d'espace de noms.
+
+**Deux robots du même nom, deux horloges.** Reliés, les deux Scout publient sous les
+mêmes clés : `scout/tf` et `scout/odom` (le lien `scout/odom → scout/base_link` de
+chacun) et `tf_static` (la hauteur du lidar : 0,446 m dans la simulation, 0 sur le
+robot ; l'origine de l'odométrie dans `world`). Le simulateur date ses messages en
+secondes depuis son lancement, le robot à l'heure réelle : la source Zenoh garde un
+arbre de transformations par horloge, et un scan n'est placé qu'avec les
+transformations de la sienne (`TransformBuffer`, `wall_clock`). Sans cela, constaté
+le 3 décembre 2026 : le Scout simulé restait sur « scout/odom → scout/base_link :
+pose trop ancienne » (les poses réelles, datées 1,8 milliard de secondes, masquaient
+les siennes, datées 50 s), et la transformation statique arrivée en dernier déplaçait
+le nuage de l'autre robot. Les images d'une caméra sont triées de la même façon, et
+une pose ne reste « fraîche » que par les messages de sa propre horloge. Les robots
+de la simulation lisent en plus leurs transformations statiques sous leur propre clé
+(`scout/tf_static`, `a2/tf_static`), que seul le simulateur publie.
 
 **Robots physiques** (`robots.irl.json`). Le Scout publie sous `scout/…` : le nuage
 de l'Ouster (`scout/ouster/points`, repère `os_lidar`), deux odométries du même
