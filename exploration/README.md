@@ -206,9 +206,9 @@ long d'un trajet.
   ou si le robot s'en écarte. Sans cela le plan changerait à chaque seconde.
 - Un robot arrêté trop près d'un obstacle peut repartir : les cellules à moins de
   1,5 m de lui, seulement « trop proches » d'un obstacle, lui sont ouvertes à coût fort.
-- Aucune manœuvre trouvée (60 000 poses essayées au plus, 0,2 s sur un portable ; non
-  mesuré sur un Orin) : la zone est abandonnée, comme une zone qu'on n'arrive pas à
-  approcher.
+- Aucune manœuvre trouvée (60 000 poses essayées au plus, 0,2 s sur un portable ; sur
+  l'Orin .22, 3,5 µs par pose mesurés sur une recherche simple, donc du même ordre) : la
+  zone est abandonnée, comme une zone qu'on n'arrive pas à approcher.
 
 **Conduite** (`car.py`). Le trajet est une suite d'arcs, chacun avec son sens de
 marche. Le robot suit l'arc sur lequel il se trouve : la courbure du trajet lue un peu
