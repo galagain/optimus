@@ -36,14 +36,14 @@ Le pont transmet les messages ROS 2 tels quels (CDR) : les quelques types utiles
 directement, sans ROS ni Docker.
 
 ```json
-{ "id": "sim-husky", "source": "zenoh", "endpoint": "tcp/192.168.1.107:7447",
-  "key_prefix": "husky", "topic": "point_cloud", "odom_topic": "odom",
+{ "id": "sim-a2", "source": "zenoh", "endpoint": "tcp/192.168.1.107:7447",
+  "key_prefix": "a2", "topic": "point_cloud", "odom_topic": "odom",
   "tf_topic": "tf", "tf_static_topic": "/tf_static",
-  "frame": "world", "base_frame": "husky/base_link",
+  "frame": "world", "base_frame": "a2/base_link",
   "cmd_vel_topic": "cmd_vel", "explore": true }
 ```
 
-- `key_prefix` est l'espace de noms du robot : `husky` → `husky/point_cloud`. Un
+- `key_prefix` est l'espace de noms du robot : `a2` → `a2/point_cloud`. Un
   topic écrit avec `/` en tête (`/tf_static`) est commun à la flotte.
 - Chaque robot a son propre arbre de transformations ; la pose à l'instant du scan
   y est interpolée. `tf_static` est demandé avec son historique, sinon un abonné
@@ -55,12 +55,27 @@ directement, sans ROS ni Docker.
   `camera_info_topic` (`camera_info`). Option éteinte par défaut : voir
   [perception/README.md](../perception/README.md), « Caméra ».
 
-**La simulation Isaac** (état de décembre 2026) : deux robots, `scout/…` et
-`husky/…`, un repère commun `world` dans le `tf_static` global, des nuages à
-environ 5 Hz. Elle tourne à 0,2 × le temps réel et **garde la dernière commande de
-vitesse reçue**. Sa configuration change parfois (adresse, noms de repères, topics
-routés) : en cas de robot muet, lister les topics du pont avant de chercher
-ailleurs — jamais avec un abonnement à `**`, qui tire aussi les images.
+**La simulation Isaac** (état du 3 décembre 2026) : deux robots, `scout/…` et
+`a2/…` (un quadrupède Unitree A2, gabarit `unitree_a2` ; seul son LiDAR avant,
+`a2/point_cloud`, est lu, pas `a2/point_cloud_rear`), un repère commun `world` dans
+le `tf_static` global, des nuages à environ 5 Hz. Elle tourne à 0,2 × le temps réel
+et **garde la dernière commande de vitesse reçue**. Sa configuration change parfois
+(adresse, noms de repères, topics routés) : en cas de robot muet, lister les topics
+du pont avant de chercher ailleurs — jamais avec un abonnement à `**`, qui tire
+aussi les images. Simulation ouverte mais à l'arrêt, ses clés restent déclarées et
+seules ses transformations statiques arrivent — ni `clock`, ni odométrie, ni nuage
+(constaté le 3 décembre) : les robots restent « En attente du LiDAR » jusqu'à ce
+qu'elle joue.
+
+**Le Scout simulé n'est pas commandé** (`robots.json`, sans `cmd_vel_topic`). Son
+espace de noms est celui du Scout physique, et le 3 décembre 2026 le routeur de la
+simulation et le pont du Scout physique étaient reliés (`@/*/router`, dans l'espace
+d'administration de l'un, liste l'autre parmi ses sessions) : une commande publiée
+sur `scout/cmd_vel` pour le robot simulé arrive aussi au robot physique, qui roulerait
+dans le hall sur un trajet calculé pour la simulation. Remettre `cmd_vel_topic` et
+`explore` seulement quand les deux routeurs sont séparés, ou quand le Scout simulé a
+changé d'espace de noms. Reliés, les deux Scout publient aussi le même lien
+`scout/odom → scout/base_link` : la pose de l'un peut sauter vers celle de l'autre.
 
 **Robots physiques** (`robots.irl.json`). Le Scout publie sous `scout/…` : le nuage
 de l'Ouster (`scout/ouster/points`, repère `os_lidar`), deux odométries du même

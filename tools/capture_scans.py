@@ -1,6 +1,6 @@
 """Record a Zenoh robot's scans with their poses, to replay the detection offline.
 
-    python3 -m tools.capture_scans sim-husky 60 capture.pkl
+    python3 -m tools.capture_scans sim-a2 60 capture.pkl
 
 Writes a list of (stamp, sensor points, rotation, origin) in the robot's map frame.
 """
